@@ -1,0 +1,8 @@
+{
+  "human": "sam",
+  "agents": [
+    {"name": "claude", "kind": "claude-code"},
+    {"name": "claude2", "kind": "claude-code", "env": {"CLAUDE_CONFIG_DIR": "~/.claude-2"}},
+    {"name": "agy", "kind": "antigravity"}
+  ]
+}

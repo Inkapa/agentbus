@@ -1,0 +1,6 @@
+[Unit]
+Description=Wake agentbus agents whose usage has come back
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/agentbus tick

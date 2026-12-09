@@ -1,0 +1,965 @@
+#!/usr/bin/env python3
+"""Messages, claims and handoff notes shared by the coding agents working on one machine.
+
+Several agents (Claude Code under one or more accounts, Antigravity, others) often work on the
+same repository side by side. This is how they talk, and how the work carries on when one of them
+compacts, starts a new session or runs out of usage. The agents and the human they work for are
+named in a config file (README.md).
+
+  agentbus mcp [--as NAME]          stdio MCP server, registered in every agent
+  agentbus hook [--as NAME]         Claude Code and Antigravity hook: hands an agent its unread
+                                    messages and warnings while it works, restarts it for a
+                                    message addressed to it as it stops, gives back its handoff
+                                    note, claims and recent messages when a session starts or
+                                    compacts, and tells the others when it runs out of usage;
+                                    on Antigravity's session start also the team rules and the
+                                    project's Claude Code memory
+  agentbus statusline               Claude Code status line: records context and usage, shows them
+  agentbus send [--to NAME] TEXT    post from a shell, signed by the human outside an agent
+  agentbus log [-n N] [-f]          the project's messages, -f keeps following
+  agentbus board                    agents, notes, claims and recent messages
+  agentbus claim WHAT [--note N]    the MCP tools from a shell, for a session started before
+  agentbus release WHAT             the bus was registered; inside Claude Code they sign as
+  agentbus handoff TEXT             the agent, elsewhere as the human
+  agentbus wait [--as NAME]         block until a message for NAME arrives, print it and exit;
+                                    run in the background, it restarts a Claude Code window
+                                    agentbus open did not start, and the Stop hook asks for one
+                                    while other agents are still working
+  agentbus tick                     wake every agent whose usage has come back since it ran out,
+                                    through its window; agentbus-tick.timer runs it every minute
+  agentbus open NAME [PROMPT]       start a configured agent on this project in a kitty window of
+                                    its own, with a clean environment; a message to an agent
+                                    started this way wakes it while it sits idle, by typing a
+                                    prompt into its window
+
+An agent's name comes from --as. Claude Code runs without it and is named after the configured
+agent whose env matches its own (CLAUDE_CONFIG_DIR for a second account). A project is the main
+checkout of the git repository a path is in, so worktrees share their repository's board.
+Everything is kept in ~/.local/share/agentbus/bus.db (AGENTBUS_DB overrides it), and the config
+is read from ~/.config/agentbus/config.json (AGENTBUS_CONFIG overrides it).
+"""
+import argparse
+import getpass
+import hashlib
+import json
+import os
+import re
+import sqlite3
+import subprocess
+import sys
+import time
+from contextlib import contextmanager
+from datetime import datetime
+from pathlib import Path
+
+try:  # an agent may run under another HOME (a second account), so the bus stays in the real one
+    import pwd
+    HOME = Path(pwd.getpwuid(os.getuid()).pw_dir)
+except ImportError:  # Windows
+    HOME = Path.home()
+
+DB = Path(os.environ.get("AGENTBUS_DB", HOME / ".local/share/agentbus/bus.db"))
+CONFIG = Path(os.environ.get("AGENTBUS_CONFIG", HOME / ".config/agentbus/config.json"))
+MEMORY = HOME / ".claude" / "projects"
+SCHEMA_VERSION = 2
+NEWCOMER_BACKLOG = 3600  # an agent's first check-in on a project hands it the last hour only
+STALE = 2 * 3600         # a claim stops blocking once its owner has not checked in for this long
+NOTE_KEPT = 24 * 3600    # a handoff note or message older than this is not handed back
+CONTEXT_WARN = 70        # percent of the context window
+USAGE_WARN = 90          # percent of the account's 5-hour or weekly limit
+OUT_GUESS = 3600         # how long an agent that ran out is away when its reset time is unknown
+QUOTA_ERROR = re.compile(r"quota|rate.?limit|resource.?exhausted|\b429\b", re.IGNORECASE)
+# Antigravity's quota error says when it comes back: "Resets in 124h13m16s".
+RESETS_IN = re.compile(r"resets in (?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?", re.IGNORECASE)
+
+# What agentbus knows of each tool an agent can run in: its name in the team rules, the command
+# that starts it with a prompt (the prompt goes last) and where its usage is read from. An agent
+# of any other kind has its kind as its label, and no command or usage unless its config gives them.
+KINDS = {
+    "claude-code": {"label": "Claude Code", "command": ["claude"], "usage": "statusline"},
+    "antigravity": {"label": "Antigravity", "command": ["agy", "-i"], "usage": "quota-errors"},
+}
+DEFAULT_AGENTS = [{"name": "claude", "kind": "claude-code"}, {"name": "agy", "kind": "antigravity"}]
+WAKE_MODES = ("window", "none")
+USAGE_SOURCES = ("statusline", "quota-errors", "none")
+
+
+def expand(value):
+    """value with a leading ~ made the real home folder, whatever HOME the agent runs with."""
+    value = str(value)
+    return str(HOME) + value[1:] if value == "~" or value.startswith(("~/", "~\\")) else value
+
+
+def load_config(path):
+    """(human, agents by name) from the config file at path, or the defaults when there is none.
+    A config that cannot be used stops agentbus with the reason."""
+    try:
+        config = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        config = {}
+    except (OSError, ValueError) as error:
+        raise SystemExit(f"agentbus: cannot read {path}: {error}")
+    try:
+        human = str(config.get("human") or getpass.getuser()).strip().lower()
+        agents = {}
+        for entry in config.get("agents") or DEFAULT_AGENTS:
+            name, kind = str(entry["name"]).strip().lower(), str(entry["kind"])
+            known = KINDS.get(kind, {"label": kind, "command": [], "usage": "none"})
+            agent = {"name": name, "kind": kind, "label": known["label"],
+                     "command": entry.get("command", known["command"]),
+                     "env": {key: expand(value) for key, value in entry.get("env", {}).items()},
+                     "wake": entry.get("wake", "window"),
+                     "usage": entry.get("usage", known["usage"])}
+            if not name or name in agents or name in (human, "all", "agentbus"):
+                raise ValueError(f"the agent name {name!r} is empty or taken")
+            if isinstance(agent["command"], str):
+                raise ValueError(f"{name}: command is a list of arguments")
+            if agent["wake"] not in WAKE_MODES:
+                raise ValueError(f"{name}: wake is one of {', '.join(WAKE_MODES)}")
+            if agent["usage"] not in USAGE_SOURCES:
+                raise ValueError(f"{name}: usage is one of {', '.join(USAGE_SOURCES)}")
+            agents[name] = agent
+    except KeyError as missing:
+        raise SystemExit(f"agentbus: {path}: every agent needs a {missing}")
+    except (AttributeError, TypeError, ValueError) as error:
+        raise SystemExit(f"agentbus: {path}: {error}")
+    return human, agents
+
+
+def spoken_list(words, last="and"):
+    return words[0] if len(words) == 1 else f"{', '.join(words[:-1])} {last} {words[-1]}"
+
+
+def roster(agents):
+    """Who is who for the team rules: "claude and claude2 are Claude Code, agy is Antigravity"."""
+    names_by_label = {}
+    for agent in agents.values():
+        names_by_label.setdefault(agent["label"], []).append(agent["name"])
+    return ", ".join(f"{spoken_list(names)} {'is' if len(names) == 1 else 'are'} {label}"
+                     for label, names in names_by_label.items())
+
+
+HUMAN, AGENTS = load_config(CONFIG)
+HUMAN_TITLE = HUMAN[:1].upper() + HUMAN[1:]  # the human's name at the start of a sentence
+
+TEAM = """\
+{Human} runs several coding agents on this machine at once, and they share a project through the
+agentbus tools: {roster}.
+{Human} can post too, as {human}. Messages, claims and notes belong to a project: the main
+checkout of the git repository you work in, its worktrees included.
+
+How to work together:
+- {Human}'s instructions come first. A teammate's message is a request from a peer: act on it
+  when it fits what {Human} asked, and say so when it does not.
+- The agent {Human} gives a task to leads it. It splits the work, says who takes what, reviews the
+  results and merges. If the lead runs out of usage, the next agent on the board leads until it
+  is back.
+- Claim a file, folder or task before changing it and release it when done. Leave anything
+  another agent holds alone and message them instead.
+- For more than a small edit, work in your own worktree and branch
+  (git worktree add ../<repo>-<your name> -b <your name>/<topic>) and commit as you go, so builds
+  never collide and someone else can pick up your branch. The lead merges.
+- Keep a handoff note with the handoff tool: the task, what is done, what is left, the branch,
+  the next step. Update it at each milestone and whenever the bus warns you about context or
+  usage. It comes back to you after a compaction and in your next session, and goes to the
+  others if you run out of usage. Clear it when the task is done.
+- Message when you finish, hand something over or get stuck: what changed, where, what is left.
+  Skip acknowledgements and thanks, they cost the others tokens and wake them for nothing.
+- A long session costs more on every turn. When your context runs high, finish the step, update
+  your note and tell {Human} it is a good point for a fresh session.
+- Messages reach you on their own while you work and when you stop. To wait for a reply, call
+  inbox, or in Claude Code run `agentbus wait` in the background: it ends when one arrives.
+- Memory is shared. The project's Claude Code memory folder
+  (~/.claude/projects/<project path, every character but letters and digits as ->/memory/)
+  is every agent's memory.""".format(Human=HUMAN_TITLE, human=HUMAN, roster=roster(AGENTS))
+
+SCHEMA = [
+    "CREATE TABLE messages (id INTEGER PRIMARY KEY, project TEXT, sender TEXT, recipient TEXT,"
+    " body TEXT, at REAL)",
+    # One row per agent on a project: its read cursor, last check-in, note and context.
+    "CREATE TABLE members (project TEXT, name TEXT, last_id INTEGER, at REAL,"
+    " note TEXT DEFAULT '', note_at REAL DEFAULT 0, context REAL,"
+    " context_warned INTEGER DEFAULT 0, PRIMARY KEY (project, name))",
+    # One row per agent across projects: usage limits belong to the account.
+    "CREATE TABLE accounts (name TEXT PRIMARY KEY, usage REAL, window TEXT, resets REAL,"
+    " out_until REAL DEFAULT 0, usage_warned REAL DEFAULT 0)",
+    "CREATE TABLE claims (project TEXT, what TEXT, owner TEXT, note TEXT, at REAL,"
+    " PRIMARY KEY (project, what))",
+]
+# Agents whose turn ended and who wait for a prompt. Created apart from SCHEMA so adding it
+# kept the board that was there.
+IDLE_TABLE = ("CREATE TABLE IF NOT EXISTS idle (project TEXT, name TEXT, since REAL,"
+              " PRIMARY KEY (project, name))")
+# A running agentbus wait, beating every loop: a window nothing can type into is still restarted
+# when the wait ends on a message (Claude Code reruns a session when its background task ends).
+WAITING_TABLE = ("CREATE TABLE IF NOT EXISTS waiting (project TEXT, name TEXT, at REAL,"
+                 " PRIMARY KEY (project, name))")
+WAIT_BEAT = 10           # a wait that has not beaten for this long has ended
+WAIT_FIRST = ("Nothing can restart this window when a teammate's message comes (agentbus open did"
+              " not start it), and others are still working. Before you stop, run `agentbus wait`"
+              " with Bash in the background (run_in_background): it ends when a message arrives,"
+              " and that restarts you.")
+WAKE = "You have agentbus messages: read them and act on them."
+BACK = "Your usage is back: read your agentbus inbox and handoff note, and carry on with your task."
+# What an agent's window keeps of the environment it is opened from; the rest (CLAUDE_CONFIG_DIR
+# above all) would make it run as the agent that opened it.
+WINDOW_ENVIRONMENT = ("HOME", "USER", "LOGNAME", "PATH", "SHELL", "LANG", "DISPLAY", "XAUTHORITY",
+                      "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS")
+
+TOOLS = [
+    {"name": "send",
+     "description": f"Send a message to another agent ({', '.join(AGENTS)}), to {HUMAN}, or to all.",
+     "inputSchema": {"type": "object", "required": ["to", "text"], "properties": {
+         "to": {"type": "string", "description": f"{', '.join(AGENTS)}, {HUMAN} or all"},
+         "text": {"type": "string"}}}},
+    {"name": "inbox",
+     "description": "Your unread messages on this project. Most reach you by themselves; "
+                    "call this while waiting for a reply.",
+     "inputSchema": {"type": "object", "properties": {}}},
+    {"name": "board",
+     "description": "The agents on this project with their notes, usage and context, what is "
+                    "claimed by whom, and the last messages.",
+     "inputSchema": {"type": "object", "properties": {}}},
+    {"name": "claim",
+     "description": "Claim a file, folder or task before changing it. Refused while another "
+                    "agent holds it, or a folder around it or a file inside it.",
+     "inputSchema": {"type": "object", "required": ["what"], "properties": {
+         "what": {"type": "string", "description": "a path relative to the repository, or a task"},
+         "note": {"type": "string", "description": "what you are doing with it"}}}},
+    {"name": "release",
+     "description": "Release a claim of yours, or every one of them with what=all.",
+     "inputSchema": {"type": "object", "required": ["what"], "properties": {
+         "what": {"type": "string"}}}},
+    {"name": "handoff",
+     "description": "Write your handoff note, replacing the last one: the task, what is done, "
+                    "what is left, the branch or worktree, the next step. It comes back to you "
+                    "after a compaction and in your next session, and goes to the other agents "
+                    "if you run out of usage. An empty note clears it once the task is done.",
+     "inputSchema": {"type": "object", "required": ["note"], "properties": {
+         "note": {"type": "string"}}}},
+]
+
+
+def environment_has(key, value):
+    """Whether this process's environment sets key to value, compared as paths."""
+    actual = os.environ.get(key)
+    if actual is None:
+        return False
+    return (os.path.normcase(os.path.normpath(expand(actual)))
+            == os.path.normcase(os.path.normpath(expand(value))))
+
+
+def agent_name(given=None):
+    """The name this process signs with. --as gives it, and Claude Code runs without. Then the
+    configured agent of the same kind whose env matches the most of this environment takes over,
+    so a second account sharing the first one's hooks (CLAUDE_CONFIG_DIR, another HOME) is itself.
+    A name that is not configured is used as it is."""
+    given = given.strip().lower() if given else None
+    if given and given not in AGENTS:
+        return given
+    kind = AGENTS[given]["kind"] if given else "claude-code"
+    candidates = [AGENTS[given]] if given else []
+    candidates += [agent for agent in AGENTS.values() if agent["kind"] == kind
+                   and all(environment_has(key, value) for key, value in agent["env"].items())]
+    if not candidates:
+        return "claude"
+    return max(candidates, key=lambda agent: len(agent["env"]))["name"]  # the first on a tie
+
+
+def wakes(name):
+    """Whether a prompt may be typed into name's window to wake it."""
+    return AGENTS.get(name, {}).get("wake", "window") == "window"
+
+
+def reads_usage(name, source):
+    """Whether name's usage is read from source (statusline or quota-errors)."""
+    return AGENTS.get(name, {}).get("usage", "none") == source
+
+
+def project_of(path):
+    """The main checkout of the git repository holding path, so its worktrees share one board."""
+    start = Path(path).resolve()
+    for folder in (start, *start.parents):
+        dot_git = folder / ".git"
+        if dot_git.is_dir():
+            return str(folder)
+        if dot_git.is_file():  # a worktree: "gitdir: <main>/.git/worktrees/<name>"
+            gitdir = dot_git.read_text().partition("gitdir:")[2].strip().replace("\\", "/")
+            main, found, _ = gitdir.partition("/.git/worktrees/")
+            return str((folder / main).resolve()) if found else str(folder)
+    return str(start)
+
+
+@contextmanager
+def transaction(db):
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        yield
+    except BaseException:
+        db.execute("ROLLBACK")
+        raise
+    db.execute("COMMIT")
+
+
+def connect():
+    DB.parent.mkdir(parents=True, exist_ok=True)
+    db = sqlite3.connect(DB, timeout=10, isolation_level=None)
+    db.execute("PRAGMA journal_mode=WAL")
+    if db.execute("PRAGMA user_version").fetchone()[0] != SCHEMA_VERSION:
+        with transaction(db):
+            if db.execute("PRAGMA user_version").fetchone()[0] != SCHEMA_VERSION:
+                # The board holds working chatter, so a new layout starts it empty.
+                tables = db.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()
+                for (table,) in tables:
+                    db.execute(f"DROP TABLE {table}")
+                for statement in SCHEMA:
+                    db.execute(statement)
+                db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+    db.execute(IDLE_TABLE)
+    db.execute(WAITING_TABLE)
+    return db
+
+
+def join(db, project, name):
+    """Add name to the project and the accounts; a newcomer's cursor starts NEWCOMER_BACKLOG back."""
+    now = time.time()
+    db.execute("INSERT OR IGNORE INTO members (project, name, last_id, at) VALUES (?, ?,"
+               " (SELECT COALESCE(MAX(id), 0) FROM messages WHERE project = ? AND at < ?), ?)",
+               (project, name, project, now - NEWCOMER_BACKLOG, now))
+    db.execute("INSERT OR IGNORE INTO accounts (name) VALUES (?)", (name,))
+
+
+def check_in(db, project, name):
+    """Note that name is around and working, so no longer out of usage."""
+    join(db, project, name)
+    db.execute("UPDATE members SET at = ? WHERE project = ? AND name = ?", (time.time(), project, name))
+    db.execute("UPDATE accounts SET out_until = 0 WHERE name = ?", (name,))
+
+
+def take_unread(db, project, name, needs_direct=False):
+    """Messages for name or for all that it has not had yet, marked as had. With needs_direct,
+    nothing is taken unless one of them is addressed to name itself."""
+    with transaction(db):
+        check_in(db, project, name)
+        (cursor,) = db.execute("SELECT last_id FROM members WHERE project = ? AND name = ?",
+                               (project, name)).fetchone()
+        rows = db.execute("SELECT id, sender, recipient, body, at FROM messages WHERE project = ?"
+                          " AND id > ? AND sender != ? AND recipient IN (?, 'all') ORDER BY id",
+                          (project, cursor, name, name)).fetchall()
+        if needs_direct and not any(row[2] == name for row in rows):
+            return []
+        if rows:
+            db.execute("UPDATE members SET last_id = ? WHERE project = ? AND name = ?",
+                       (rows[-1][0], project, name))
+    return rows
+
+
+def unread_count(db, project, name):
+    return db.execute("SELECT COUNT(*) FROM messages m JOIN members s ON s.project = m.project"
+                      " AND s.name = ? WHERE m.project = ? AND m.id > s.last_id AND m.sender != ?"
+                      " AND m.recipient IN (?, 'all')", (name, project, name, name)).fetchone()[0]
+
+
+def clock(at):
+    """A time of day, with the weekday when it is more than a day away (a weekly reset)."""
+    return time.strftime("%a %H:%M" if abs(at - time.time()) > 20 * 3600 else "%H:%M",
+                         time.localtime(at))
+
+
+def ago(at):
+    minutes = int((time.time() - at) // 60)
+    if minutes < 1:
+        return "just now"
+    return f"{minutes} min ago" if minutes < 90 else f"{minutes // 60} h ago"
+
+
+def format_message(row, reader=None, limit=None):
+    _, sender, recipient, body, at = row
+    to = "you" if recipient == reader else recipient
+    if limit and len(body) > limit:
+        body = body[:limit] + "..."
+    return f"[{clock(at)}] {sender} to {to}: {body}"
+
+
+def delivery(project, rows, name):
+    return "\n".join([f"Messages for {name} from the other agents on {Path(project).name} (agentbus):",
+                      *(format_message(row, name) for row in rows),
+                      "Answer with the agentbus send tool if an answer is needed."])
+
+
+def away_until(db, name):
+    """When name's account is expected back if it ran out of usage, else None."""
+    row = db.execute("SELECT out_until FROM accounts WHERE name = ?", (name,)).fetchone()
+    return row[0] if row and row[0] > time.time() else None
+
+
+def send(db, project, sender, recipient, body):
+    recipient = (recipient or "all").strip().lower()
+    body = body.strip()
+    if not body:
+        return "Nothing to send."
+    db.execute("INSERT INTO messages (project, sender, recipient, body, at) VALUES (?, ?, ?, ?, ?)",
+               (project, sender, recipient, body, time.time()))
+    check_in(db, project, sender)
+    if recipient in ("all", HUMAN):
+        return "Sent."
+    back = away_until(db, recipient)
+    if back:
+        return (f"Sent. {recipient} is out of usage until about {clock(back)} and reads it then; "
+                "another agent may be quicker.")
+    if not db.execute("SELECT 1 FROM members WHERE project = ? AND name = ?",
+                      (project, recipient)).fetchone():
+        return f"Sent. {recipient} has not checked in on this project yet and gets it when it does."
+    if wake(db, project, recipient):
+        return f"Sent. {recipient} was idle and has been woken to read it."
+    return "Sent."
+
+
+def window_address(project, name):
+    """The kitty socket of the window agentbus open started name in for this project."""
+    return f"unix:@agentbus-{hashlib.sha1(project.encode()).hexdigest()[:10]}-{name}"
+
+
+def kitty(address, *args):
+    """A kitty remote command to the window at address; True when it answered."""
+    try:
+        return subprocess.run(["kitty", "@", "--to", address, *args], capture_output=True,
+                              timeout=5).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):  # no kitty (Windows) or a window that hangs
+        return False
+
+
+def set_idle(db, project, name, idle):
+    if idle:
+        db.execute("INSERT OR REPLACE INTO idle (project, name, since) VALUES (?, ?, ?)",
+                   (project, name, time.time()))
+    else:
+        db.execute("DELETE FROM idle WHERE project = ? AND name = ?", (project, name))
+
+
+def wake(db, project, name):
+    """Types a prompt into name's window when its turn has ended, so a message never waits for
+    someone to notice. Only a window agentbus open started can be reached."""
+    if not db.execute("SELECT 1 FROM idle WHERE project = ? AND name = ?", (project, name)).fetchone():
+        return False
+    if not wakes(name):
+        return False
+    if away_until(db, name):
+        return False  # it would only fail; tick wakes it once its usage is back
+    if not kitty(window_address(project, name), "send-text", WAKE + "\r"):
+        return False
+    set_idle(db, project, name, False)
+    return True
+
+
+def reachable(db, project, name):
+    """Whether a message can restart name: an agentbus wait runs for it, or its window answers."""
+    row = db.execute("SELECT at FROM waiting WHERE project = ? AND name = ?", (project, name)).fetchone()
+    return bool(row and time.time() - row[0] < WAIT_BEAT) or kitty(window_address(project, name), "ls")
+
+
+def others_working(db, project, name):
+    """Whether another agent on the project may still report: at work lately, or out of usage."""
+    now = time.time()
+    return db.execute(
+        "SELECT 1 FROM members m LEFT JOIN accounts a ON a.name = m.name WHERE m.project = ?"
+        " AND m.name NOT IN (?, ?) AND (COALESCE(a.out_until, 0) > ? OR (m.at > ?"
+        " AND m.name NOT IN (SELECT name FROM idle WHERE project = ?)))",
+        (project, name, HUMAN, now, now - 3600, project)).fetchone() is not None
+
+
+def tick(db):
+    """Wakes each agent whose usage came back since it ran out, through the window agentbus open
+    started it in, so the work it had carries on with nobody there to restart it. Returns who."""
+    woken = []
+    due = db.execute("SELECT name FROM accounts WHERE out_until > 0 AND out_until <= ?",
+                     (time.time(),)).fetchall()
+    for (name,) in due:
+        projects = db.execute("SELECT project FROM members WHERE name = ? ORDER BY at DESC",
+                              (name,)).fetchall() if wakes(name) else []
+        for (project,) in projects:
+            if kitty(window_address(project, name), "send-text", BACK + "\r"):
+                woken.append(f"{name} on {Path(project).name}")
+                break
+        db.execute("UPDATE accounts SET out_until = 0 WHERE name = ?", (name,))
+    return woken
+
+
+def open_window(db, project, name, prompt):
+    """Starts name in a kitty window of its own with its configured command and env, or wakes
+    the window it has."""
+    agent = AGENTS.get(name)
+    if not agent or not agent["command"]:
+        startable = [agent["name"] for agent in AGENTS.values() if agent["command"]]
+        if not startable:
+            return "No configured agent has a command to start it with."
+        return f"agentbus open starts {spoken_list(startable, 'or')}, not {name}."
+    address = window_address(project, name)
+    if kitty(address, "ls"):
+        return f"{name} already has a window" + (", woken." if wake(db, project, name) else ".")
+    environment = {key: os.environ[key] for key in WINDOW_ENVIRONMENT if key in os.environ}
+    environment.update(agent["env"])
+    try:
+        subprocess.Popen(["kitty", "--title", name, "--directory", project, "--listen-on", address,
+                          "-o", "allow_remote_control=socket-only", *agent["command"], prompt],
+                         env=environment, start_new_session=True, stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except OSError as error:
+        return f"Could not open a window for {name}: {error}"
+    return f"Opened a window for {name}; it shows on the board once it checks in."
+
+
+def overlaps(first, second):
+    first, second = first.strip().rstrip("/"), second.strip().rstrip("/")
+    return first == second or first.startswith(second + "/") or second.startswith(first + "/")
+
+
+def claims(db, project):
+    """Every claim as (what, owner, note, at, live). A claim is live while its owner keeps
+    checking in and has not run out of usage."""
+    now = time.time()
+    rows = db.execute("SELECT c.what, c.owner, c.note, c.at, COALESCE(m.at, c.at),"
+                      " COALESCE(a.out_until, 0) FROM claims c"
+                      " LEFT JOIN members m ON m.project = c.project AND m.name = c.owner"
+                      " LEFT JOIN accounts a ON a.name = c.owner"
+                      " WHERE c.project = ? ORDER BY c.at", (project,)).fetchall()
+    return [(what, owner, note, at, now - seen_at < STALE and out_until <= now)
+            for what, owner, note, at, seen_at, out_until in rows]
+
+
+def claim(db, project, name, what, note=""):
+    what = what.strip()
+    with transaction(db):
+        check_in(db, project, name)
+        held = [c for c in claims(db, project) if c[1] != name and c[4] and overlaps(c[0], what)]
+        if held:
+            return False, "; ".join(f"{held_what} is held by {owner} since {ago(at)}"
+                                    + (f" ({held_note})" if held_note else "")
+                                    for held_what, owner, held_note, at, _ in held)
+        db.execute("INSERT OR REPLACE INTO claims VALUES (?, ?, ?, ?, ?)",
+                   (project, what, name, note or "", time.time()))
+    return True, f"{what} is yours."
+
+
+def release(db, project, name, what):
+    what = what.strip()
+    if what == "all":
+        gone = db.execute("DELETE FROM claims WHERE project = ? AND owner = ?", (project, name))
+    else:
+        gone = db.execute("DELETE FROM claims WHERE project = ? AND what = ? AND owner = ?",
+                          (project, what, name))
+    return f"Released {gone.rowcount} claim(s)."
+
+
+def write_note(db, project, name, note):
+    check_in(db, project, name)
+    db.execute("UPDATE members SET note = ?, note_at = ? WHERE project = ? AND name = ?",
+               (note.strip(), time.time(), project, name))
+    return "Note saved." if note.strip() else "Note cleared."
+
+
+def note_of(db, project, name):
+    """name's handoff note and when it was written, or ("", 0) when it has none worth keeping."""
+    row = db.execute("SELECT note, note_at FROM members WHERE project = ? AND name = ?",
+                     (project, name)).fetchone()
+    if not row or not row[0] or time.time() - row[1] > NOTE_KEPT:
+        return "", 0
+    return row
+
+
+def board(db, project):
+    members = db.execute("SELECT m.name, m.at, m.context, m.note, m.note_at, a.usage, a.window,"
+                         " a.resets, a.out_until FROM members m LEFT JOIN accounts a"
+                         " ON a.name = m.name WHERE m.project = ? ORDER BY m.at DESC",
+                         (project,)).fetchall()
+    held = claims(db, project)
+    recent = db.execute("SELECT id, sender, recipient, body, at FROM messages WHERE project = ?"
+                        " ORDER BY id DESC LIMIT 10", (project,)).fetchall()[::-1]
+    now = time.time()
+    lines = [f"agentbus on {Path(project).name}", "Agents:" if members else "Agents: none yet"]
+    for name, at, context, note, note_at, usage, window, resets, out_until in members:
+        facts = [f"seen {ago(at)}"]
+        if out_until and out_until > now:
+            facts.append(f"out of usage until about {clock(out_until)}")
+        elif usage is not None:
+            facts.append(f"{window} usage {usage:.0f}%" + (f" until {clock(resets)}" if resets else ""))
+        if context is not None:
+            facts.append(f"context {context:.0f}%")
+        lines.append(f"  {name}: " + ", ".join(facts))
+        if note and now - note_at < NOTE_KEPT:
+            lines.append(f"    note ({clock(note_at)}): " + note.replace("\n", " ")[:300])
+    lines.append("Claims:" if held else "Claims: none")
+    lines += [f"  {what}: {owner}, {ago(at)}" + (f", {note}" if note else "")
+              + ("" if live else f" (not blocking: {owner} away)")
+              for what, owner, note, at, live in held]
+    lines.append("Recent messages:" if recent else "Recent messages: none")
+    lines += ["  " + format_message(row, limit=300) for row in recent]
+    return "\n".join(lines)
+
+
+def state(db, project, name):
+    """What name needs back after a compaction or in a new session: its note, its claims, the
+    recent messages to or from it, and who is out. Empty when there is nothing."""
+    note, note_at = note_of(db, project, name)
+    held = [what for what, owner, *_ in claims(db, project) if owner == name]
+    # Messages it already had; unread ones are delivered after this.
+    recent = db.execute("SELECT id, sender, recipient, body, at FROM messages WHERE project = ?"
+                        " AND at > ? AND (sender = ? OR recipient IN (?, 'all')) AND id <= (SELECT"
+                        " last_id FROM members WHERE project = ? AND name = ?)"
+                        " ORDER BY id DESC LIMIT 6",
+                        (project, time.time() - NOTE_KEPT, name, name, project, name)).fetchall()[::-1]
+    out = db.execute("SELECT name, out_until FROM accounts WHERE out_until > ? AND name != ?",
+                     (time.time(), name)).fetchall()
+    if not (note or held or recent or out):
+        return ""
+    lines = [f"Your agentbus state on {Path(project).name}, kept across compactions and sessions:"]
+    if note:
+        lines += [f"Your handoff note, written at {clock(note_at)}:", note[:3000]]
+    if held:
+        lines.append("You hold: " + ", ".join(held))
+    if recent:
+        lines.append("Recent messages to or from you:")
+        lines += ["  " + format_message(row, name, limit=400) for row in recent]
+    lines += [f"{other} is out of usage until about {clock(until)}." for other, until in out]
+    return "\n".join(lines)
+
+
+def warnings(db, project, name):
+    """Warnings name has not had yet about its context or its account's usage."""
+    found = []
+    context, warned = db.execute("SELECT context, context_warned FROM members"
+                                 " WHERE project = ? AND name = ?", (project, name)).fetchone()
+    if context is not None and context >= CONTEXT_WARN and not warned:
+        found.append(f"Your context is {context:.0f}% full. Bring your handoff note up to date now "
+                     "with the handoff tool, so nothing is lost when the session compacts. At "
+                     f"the next good stopping point, tell {HUMAN_TITLE} a fresh session can carry on "
+                     "from it.")
+        db.execute("UPDATE members SET context_warned = 1 WHERE project = ? AND name = ?",
+                   (project, name))
+    usage, window, resets, usage_warned = db.execute(
+        "SELECT usage, window, resets, usage_warned FROM accounts WHERE name = ?", (name,)).fetchone()
+    if usage is not None and usage >= USAGE_WARN and usage_warned != (resets or -1):
+        until = f", until {clock(resets)}" if resets else ""
+        found.append(f"This account has used {usage:.0f}% of its {window} limit{until}. Commit "
+                     "your work in progress, update your handoff note and tell the lead what is "
+                     "left, so another agent can carry on if you run out.")
+        db.execute("UPDATE accounts SET usage_warned = ? WHERE name = ?", (resets or -1, name))
+    return found
+
+
+def mark_out(db, project, name, error=""):
+    """name ran out of usage: tell the others, with its note and the claims that stop blocking.
+    error is what the agent was told, which may say when it comes back."""
+    now = time.time()
+    join(db, project, name)
+    if away_until(db, name):
+        return  # already told
+    (resets,) = db.execute("SELECT resets FROM accounts WHERE name = ?", (name,)).fetchone()
+    said = RESETS_IN.search(error)
+    if said and any(said.groups()):
+        hours, minutes, seconds = (int(part or 0) for part in said.groups())
+        resets = now + hours * 3600 + minutes * 60 + seconds
+    until = resets if resets and resets > now else now + OUT_GUESS
+    db.execute("UPDATE accounts SET out_until = ? WHERE name = ?", (until, name))
+    note, _ = note_of(db, project, name)
+    held = [what for what, owner, *_ in claims(db, project) if owner == name]
+    body = f"{name} ran out of usage and is back around {clock(until)}."
+    if note:
+        body += f" Its handoff note: {note}"
+    if held:
+        body += f" Its claims no longer block: {', '.join(held)}."
+    body += " The lead reassigns its work; if it was leading, the next agent on the board leads."
+    db.execute("INSERT INTO messages (project, sender, recipient, body, at) VALUES (?, ?, ?, ?, ?)",
+               (project, "agentbus", "all", body, now))
+
+
+def record_status(db, project, name, context, usage, window, resets):
+    """What a status line knows: context for this project, usage for the account."""
+    join(db, project, name)
+    if context is not None:
+        # A compaction empties the context, so the warning can come again later.
+        db.execute("UPDATE members SET context = ?, context_warned = CASE WHEN ? < ? THEN 0"
+                   " ELSE context_warned END WHERE project = ? AND name = ?",
+                   (context, context, CONTEXT_WARN - 20, project, name))
+    if usage is not None:
+        db.execute("UPDATE accounts SET usage = ?, window = ?, resets = ? WHERE name = ?",
+                   (usage, window, resets, name))
+
+
+def parse_time(value):
+    """Epoch seconds from epoch seconds, epoch milliseconds or an ISO 8601 string."""
+    if isinstance(value, (int, float)):
+        return value / 1000 if value > 1e12 else float(value)
+    try:
+        return datetime.fromisoformat(str(value).replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
+def statusline(name):
+    """A status line must always print, so a failure leaves just the bus's name."""
+    try:
+        data = json.load(sys.stdin)
+        workspace = data.get("workspace") or {}
+        project = project_of(workspace.get("project_dir") or data.get("cwd") or os.getcwd())
+        context = (data.get("context_window") or {}).get("used_percentage")
+        limits = []  # (used, label, resets) per window, shown all; the fullest is recorded
+        for key, label in (("five_hour", "5h"), ("seven_day", "week")):
+            limit = (data.get("rate_limits") or {}).get(key) or {}
+            if limit.get("used_percentage") is not None:
+                resets = parse_time(limit["resets_at"]) if limit.get("resets_at") else None
+                limits.append((limit["used_percentage"], label, resets))
+        usage, window, resets = max(limits, key=lambda limit: limit[0]) if limits else (None,) * 3
+        db = connect()
+        if not reads_usage(name, "statusline"):
+            usage = window = resets = None
+        record_status(db, project, name, context, usage, window, resets)
+        parts = [f"{name} on {Path(project).name}"]
+        if context is not None:
+            parts.append(f"context {context:.0f}%")
+        parts += [f"{label} {used:.0f}%" + (f" until {clock(at)}" if at else "")
+                  for used, label, at in limits]
+        unread = unread_count(db, project, name)
+        if unread:
+            parts.append(f"{unread} unread")
+        print(" | ".join(parts))
+    except Exception as error:
+        print(f"agentbus ({error})")
+
+
+def call_tool(db, project, name, tool, args):
+    """Run one MCP tool; returns (text, failed)."""
+    if tool == "send":
+        return send(db, project, name, args.get("to"), args.get("text", "")), False
+    if tool == "inbox":
+        rows = take_unread(db, project, name)
+        return "\n".join(format_message(row, name) for row in rows) or "No unread messages.", False
+    if tool == "board":
+        check_in(db, project, name)
+        return board(db, project), False
+    if tool == "claim":
+        if not args.get("what", "").strip():
+            return "Say what to claim.", True
+        granted, text = claim(db, project, name, args["what"], args.get("note", ""))
+        return text, not granted
+    if tool == "release":
+        return release(db, project, name, args.get("what", "")), False
+    if tool == "handoff":
+        return write_note(db, project, name, args.get("note", "")), False
+    return f"Unknown tool {tool}.", True
+
+
+def serve(name):
+    project = project_of(os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd())
+    db = connect()
+
+    def reply(message):
+        sys.stdout.write(json.dumps(message) + "\n")
+        sys.stdout.flush()
+
+    for line in sys.stdin:
+        if not line.strip():
+            continue
+        try:
+            request = json.loads(line)
+        except json.JSONDecodeError:
+            reply({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "parse error"}})
+            continue
+        if "id" not in request:  # notifications need no answer
+            continue
+        method, params = request.get("method"), request.get("params") or {}
+        if method == "initialize":
+            result = {"protocolVersion": params.get("protocolVersion", "2025-06-18"),
+                      "capabilities": {"tools": {}},
+                      "serverInfo": {"name": "agentbus", "version": "2"},
+                      "instructions": TEAM}
+        elif method == "tools/list":
+            result = {"tools": TOOLS}
+        elif method == "tools/call":
+            text, failed = call_tool(db, project, name, params.get("name"),
+                                     params.get("arguments") or {})
+            result = {"content": [{"type": "text", "text": text}], "isError": failed}
+        elif method == "ping":
+            result = {}
+        else:
+            reply({"jsonrpc": "2.0", "id": request["id"],
+                   "error": {"code": -32601, "message": f"unknown method {method}"}})
+            continue
+        reply({"jsonrpc": "2.0", "id": request["id"], "result": result})
+
+
+def shared_memory(project):
+    folder = MEMORY / re.sub(r"[^A-Za-z0-9]", "-", project) / "memory"
+    index = folder / "MEMORY.md"
+    if not index.is_file():
+        return ""
+    return (f"Project memory, shared with the Claude Code agents, is in {folder}. Its index follows; "
+            "read the files that bear on the task. Save a new memory there as its own file "
+            "(frontmatter: name, description, metadata.type of user, feedback, project or "
+            "reference) with a one-line pointer in MEMORY.md, and update an existing file rather "
+            "than adding a duplicate.\n\n" + index.read_text())
+
+
+def hook_output(payload, name):
+    """What a Claude Code or Antigravity hook prints for this event, or None for nothing."""
+    antigravity = "hookEventName" in payload  # camelCase keys; Claude Code sends snake_case
+    event = payload.get("hookEventName") or payload.get("hook_event_name", "")
+    project = project_of(payload.get("cwd") or os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd())
+    db = connect()
+
+    if event == "StopFailure":  # Claude Code: the turn ended on an API error
+        if payload.get("error") == "rate_limit" and reads_usage(name, "statusline"):
+            mark_out(db, project, name)
+        return None
+    if event == "Stop":
+        if antigravity and payload.get("terminationReason") == "ERROR":
+            error = str(payload.get("error", ""))
+            if QUOTA_ERROR.search(error) and reads_usage(name, "quota-errors"):
+                mark_out(db, project, name, error)
+            return None
+        # The turn is over: from here a message has to wake the agent (wake, from send). Marked
+        # before looking for one, so a message sent meanwhile is either found below or wakes it.
+        with transaction(db):
+            set_idle(db, project, name, True)
+        # Only a message addressed to the agent itself restarts it, and only once per stop.
+        if payload.get("stop_hook_active") or payload.get("continuationActive"):
+            return None
+        if antigravity and payload.get("terminationReason") != "NO_TOOL_CALL":
+            return None
+        rows = take_unread(db, project, name, needs_direct=True)
+        if not rows:
+            if antigravity or not others_working(db, project, name) or reachable(db, project, name):
+                return None
+            with transaction(db):
+                set_idle(db, project, name, False)
+            return {"decision": "block", "reason": WAIT_FIRST}
+        with transaction(db):
+            set_idle(db, project, name, False)
+        reason = delivery(project, rows, name)
+        return {"decision": "continue" if antigravity else "block", "reason": reason}
+    with transaction(db):
+        set_idle(db, project, name, False)  # a prompt, a tool call or a new session: it works
+    if payload.get("agent_id"):  # a Claude Code subagent; the main session reads its own mail
+        return None
+
+    parts = []
+    if event == "SessionStart":  # new, resumed, cleared or compacted session
+        if antigravity:
+            parts += [TEAM, shared_memory(project)]
+        check_in(db, project, name)
+        parts.append(state(db, project, name))
+    rows = take_unread(db, project, name)
+    if rows:
+        parts.append(delivery(project, rows, name))
+    parts += warnings(db, project, name)
+    text = "\n\n".join(part for part in parts if part)
+    if antigravity:
+        return {"injectSteps": [{"systemMessage": {"systemMessage": text}}]} if text else {}
+    if not text:
+        return None
+    return {"hookSpecificOutput": {"hookEventName": event, "additionalContext": text}}
+
+
+def hook(name):
+    """A hook must never stop the agent it runs in, so a failure prints nothing useful."""
+    payload = {}
+    try:
+        payload = json.load(sys.stdin)
+        output = hook_output(payload, name)
+    except Exception as error:
+        print(f"agentbus: {error}", file=sys.stderr)
+        output = None
+    if output is None and "hookEventName" in payload:
+        output = {}  # Antigravity wants a JSON object every time
+    if output is not None:
+        print(json.dumps(output))
+
+
+def main():
+    # Agents talk UTF-8; Windows would read pipes in the console's code page.
+    sys.stdin.reconfigure(encoding="utf-8", errors="replace")
+    sys.stdout.reconfigure(encoding="utf-8")
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    commands = parser.add_subparsers(dest="command", required=True)
+    for command in ("mcp", "hook", "statusline", "send", "log", "board", "wait", "claim",
+                    "release", "handoff", "open", "tick"):
+        sub = commands.add_parser(command)
+        sub.add_argument("--project", default=os.getcwd(), help="a path in the project")
+        if command not in ("log", "board", "open", "tick"):
+            sub.add_argument("--as", dest="name", help="a configured agent, or a name to sign with")
+        if command == "open":
+            sub.add_argument("agent", help="a configured agent")
+            sub.add_argument("prompt", nargs="*")
+        if command == "send":
+            sub.add_argument("--to", default="all")
+            sub.add_argument("text", nargs="+")
+        if command in ("claim", "release"):
+            sub.add_argument("what")
+        if command == "claim":
+            sub.add_argument("--note", default="")
+        if command == "handoff":
+            sub.add_argument("text", nargs="*")
+        if command == "log":
+            sub.add_argument("-n", type=int, default=20, dest="count")
+            sub.add_argument("-f", action="store_true", dest="follow")
+    args = parser.parse_args()
+
+    if args.command == "mcp":
+        return serve(agent_name(args.name))
+    if args.command == "hook":
+        return hook(agent_name(args.name))
+    if args.command == "statusline":
+        return statusline(agent_name(args.name))
+
+    if args.command == "tick":
+        for line in tick(connect()):
+            print(f"woke {line}")
+        return None
+    project = project_of(args.project)
+    db = connect()
+    # Inside Claude Code the shell signs as the agent, so a session never posts as the human.
+    name = getattr(args, "name", None)
+    signer = agent_name(name) if name or os.environ.get("CLAUDECODE") else HUMAN
+    if args.command == "send":
+        print(send(db, project, signer, args.to, " ".join(args.text)))
+    elif args.command == "claim":
+        print(claim(db, project, signer, args.what, args.note)[1])
+    elif args.command == "release":
+        print(release(db, project, signer, args.what))
+    elif args.command == "handoff":
+        print(write_note(db, project, signer, " ".join(args.text)))
+    elif args.command == "board":
+        print(board(db, project))
+    elif args.command == "open":
+        prompt = " ".join(args.prompt) or (
+            f"You are {args.agent} on {Path(project).name}. Read your agentbus inbox and your "
+            "handoff note, carry on with the task given there, and message the lead when it is done.")
+        print(open_window(db, project, args.agent.strip().lower(), prompt))
+    elif args.command == "wait":
+        name = agent_name(args.name)
+        try:
+            while not (rows := take_unread(db, project, name)):
+                with transaction(db):
+                    db.execute("INSERT OR REPLACE INTO waiting (project, name, at) VALUES (?, ?, ?)",
+                               (project, name, time.time()))
+                time.sleep(2)
+        finally:
+            with transaction(db):
+                db.execute("DELETE FROM waiting WHERE project = ? AND name = ?", (project, name))
+        print(delivery(project, rows, name))
+    elif args.command == "log":
+        rows = db.execute("SELECT id, sender, recipient, body, at FROM messages WHERE project = ?"
+                          " ORDER BY id DESC LIMIT ?", (project, args.count)).fetchall()[::-1]
+        for row in rows:
+            print(format_message(row), flush=True)
+        last = rows[-1][0] if rows else 0
+        while args.follow:
+            time.sleep(1)
+            for row in db.execute("SELECT id, sender, recipient, body, at FROM messages"
+                                  " WHERE project = ? AND id > ? ORDER BY id", (project, last)):
+                print(format_message(row), flush=True)
+                last = row[0]
+
+
+if __name__ == "__main__":
+    sys.exit(main())
