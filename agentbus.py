@@ -26,7 +26,8 @@ named in a config file (README.md).
                                     agentbus open did not start, and the Stop hook asks for one
                                     while other agents are still working
   agentbus tick                     wake every agent whose usage has come back since it ran out,
-                                    through its window; agentbus-tick.timer runs it every minute
+                                    through its window, or a new one when work waits for it;
+                                    agentbus-tick.timer runs it every minute
   agentbus open NAME [PROMPT]       start a configured agent on this project in a kitty window of
                                     its own, with a clean environment; a message to an agent
                                     started this way wakes it while it sits idle, by typing a
@@ -44,6 +45,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -203,6 +205,8 @@ WAKE = "You have agentbus messages: read them and act on them."
 BACK = "Your usage is back: read your agentbus inbox and handoff note, and carry on with your task."
 # What an agent's window keeps of the environment it is opened from; the rest (CLAUDE_CONFIG_DIR
 # above all) would make it run as the agent that opened it.
+WINDOW_SETTLE = 3  # seconds before a new window is first asked whether it is open
+WINDOW_START_TRIES = 12  # seconds after that for it to answer on its socket
 WINDOW_ENVIRONMENT = ("HOME", "USER", "LOGNAME", "PATH", "SHELL", "LANG", "DISPLAY", "XAUTHORITY",
                       "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS")
 
@@ -429,6 +433,12 @@ def kitty(address, *args):
         return False
 
 
+def type_prompt(address, text):
+    """Types text into the window at address and submits it. The Enter goes as a key of its
+    own: Claude Code drops a carriage return sent inside the text, leaving the prompt unsent."""
+    return kitty(address, "send-text", text) and kitty(address, "send-key", "enter")
+
+
 def set_idle(db, project, name, idle):
     if idle:
         db.execute("INSERT OR REPLACE INTO idle (project, name, since) VALUES (?, ?, ?)",
@@ -446,7 +456,7 @@ def wake(db, project, name):
         return False
     if away_until(db, name):
         return False  # it would only fail; tick wakes it once its usage is back
-    if not kitty(window_address(project, name), "send-text", WAKE + "\r"):
+    if not type_prompt(window_address(project, name), WAKE):
         return False
     set_idle(db, project, name, False)
     return True
@@ -469,19 +479,36 @@ def others_working(db, project, name):
 
 
 def tick(db):
-    """Wakes each agent whose usage came back since it ran out, through the window agentbus open
-    started it in, so the work it had carries on with nobody there to restart it. Returns who."""
+    """Wakes each agent whose usage came back since it ran out, so the work it had carries on
+    with nobody there to restart it: through the window agentbus open started it in, or, when
+    that window is gone, a new one on the project where it has a note or messages waiting.
+    An agent is due when it was marked out, or when its status line last read a full account
+    and the reset has passed (an agent that stops at its limit is not always marked out).
+    Returns a line for each agent woken or that could not be."""
+    now = time.time()
     woken = []
-    due = db.execute("SELECT name FROM accounts WHERE out_until > 0 AND out_until <= ?",
-                     (time.time(),)).fetchall()
+    due = db.execute("SELECT name FROM accounts WHERE (out_until > 0 AND out_until <= ?)"
+                     " OR (usage >= 100 AND resets <= ?)", (now, now)).fetchall()
     for (name,) in due:
-        projects = db.execute("SELECT project FROM members WHERE name = ? ORDER BY at DESC",
-                              (name,)).fetchall() if wakes(name) else []
-        for (project,) in projects:
-            if kitty(window_address(project, name), "send-text", BACK + "\r"):
-                woken.append(f"{name} on {Path(project).name}")
-                break
-        db.execute("UPDATE accounts SET out_until = 0 WHERE name = ?", (name,))
+        projects = [project for (project,) in db.execute(
+            "SELECT project FROM members WHERE name = ? ORDER BY at DESC", (name,))] if wakes(name) else []
+        reached = next((project for project in projects
+                        if type_prompt(window_address(project, name), BACK)), None)
+        if not reached:
+            waiting = [project for project in projects
+                       if note_of(db, project, name)[0] or unread_count(db, project, name)]
+            if waiting:
+                reached = waiting[0]
+                if not open_window(db, reached, name, BACK).startswith("Opened"):
+                    woken.append(f"could not wake {name} on {Path(reached).name}: its window would not open")
+                    db.execute("INSERT INTO messages (project, sender, recipient, body, at)"
+                               " VALUES (?, ?, 'all', ?, ?)", (reached, "agentbus",
+                               f"{name}'s usage is back but its window would not open.", now))
+                    reached = None
+        if reached:
+            woken.append(f"woke {name} on {Path(reached).name}")
+        # The status line gives the account's usage again once the agent runs.
+        db.execute("UPDATE accounts SET out_until = 0, usage = NULL WHERE name = ?", (name,))
     return woken
 
 
@@ -499,14 +526,23 @@ def open_window(db, project, name, prompt):
         return f"{name} already has a window" + (", woken." if wake(db, project, name) else ".")
     environment = {key: os.environ[key] for key in WINDOW_ENVIRONMENT if key in os.environ}
     environment.update(agent["env"])
+    command = ["kitty", "--title", name, "--directory", project, "--listen-on", address,
+               "-o", "allow_remote_control=socket-only", *agent["command"], prompt]
+    if os.environ.get("INVOCATION_ID") and shutil.which("systemd-run"):
+        # Run from a systemd unit (the tick timer, a job set for later), the window would be
+        # killed with the unit as soon as this process ends, so it gets a scope of its own.
+        command = ["systemd-run", "--user", "--scope", "--quiet", *command]
     try:
-        subprocess.Popen(["kitty", "--title", name, "--directory", project, "--listen-on", address,
-                          "-o", "allow_remote_control=socket-only", *agent["command"], prompt],
-                         env=environment, start_new_session=True, stdin=subprocess.DEVNULL,
+        subprocess.Popen(command, env=environment, start_new_session=True, stdin=subprocess.DEVNULL,
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     except OSError as error:
         return f"Could not open a window for {name}: {error}"
-    return f"Opened a window for {name}; it shows on the board once it checks in."
+    time.sleep(WINDOW_SETTLE)  # a command that fails at once has closed its window by then
+    for _ in range(WINDOW_START_TRIES):
+        if kitty(address, "ls"):
+            return f"Opened a window for {name}; it shows on the board once it checks in."
+        time.sleep(1)
+    return f"Could not open a window for {name}: it was not open after {WINDOW_SETTLE + WINDOW_START_TRIES} s."
 
 
 def overlaps(first, second):
@@ -913,7 +949,7 @@ def main():
 
     if args.command == "tick":
         for line in tick(connect()):
-            print(f"woke {line}")
+            print(line)
         return None
     project = project_of(args.project)
     db = connect()

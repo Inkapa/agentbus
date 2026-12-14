@@ -31,7 +31,8 @@ Hooks do the rest:
 Waking an idle agent:
 
 - `agentbus open NAME` starts a configured agent in a kitty window of its own, with a clean environment and a remote-control socket. When a message addressed to it arrives after its turn has ended, agentbus types a prompt into that window.
-- `agentbus tick`, run every minute by the user timer in `systemd/`, wakes an agent the same way once the usage it ran out of has come back.
+- `agentbus tick`, run every minute by the user timer in `systemd/`, wakes an agent the same way once the usage it ran out of has come back: when it was marked out, or when its status line last read a full account and the reset has passed. If its window is gone and a handoff note or messages wait for it, tick opens a new one; when that fails, it posts so on the board.
+- `agentbus open` only reports a window as opened once it answers on its socket. Run from a systemd unit (the timer, or a job set for later with `systemd-run`), it starts the window in a scope of its own, since systemd would otherwise kill it with the unit.
 - A Claude Code window that agentbus did not open cannot be typed into. While other agents are still working, its Stop hook asks it to run `agentbus wait` in the background first; the wait ends when a message arrives, and that restarts the session.
 
 ## Install

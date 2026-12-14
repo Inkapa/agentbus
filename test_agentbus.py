@@ -136,18 +136,42 @@ class AgentBusTest(unittest.TestCase):
             self.assertEqual(agentbus.agent_name("agy"), "agy2")  # shares agy's hook file
         self.assertEqual(agentbus.agent_name("Reviewer"), "reviewer")  # not configured: as given
 
+    def open_with(self, name, environment=None):
+        """open_window for name with the start stubbed and the window answering once started,
+        outside systemd unless environment says otherwise. Returns its answer and the stub."""
+        with mock.patch.object(agentbus.subprocess, "Popen") as popen, \
+                mock.patch.object(agentbus, "kitty", lambda address, *args: popen.called), \
+                mock.patch.object(agentbus.shutil, "which", return_value="/usr/bin/systemd-run"), \
+                mock.patch.object(agentbus.time, "sleep"), \
+                mock.patch.dict(os.environ, environment or {}):
+            if not environment:
+                os.environ.pop("INVOCATION_ID", None)
+            return agentbus.open_window(self.db, self.project, name, "go"), popen
+
     def test_open_starts_the_configured_command(self):
-        no_window = mock.patch.object(agentbus, "kitty", lambda address, *args: False)
-        with no_window, mock.patch.object(agentbus.subprocess, "Popen") as popen:
-            self.assertIn("Opened", agentbus.open_window(self.db, self.project, "claude2", "go"))
-            command, environment = popen.call_args[0][0], popen.call_args[1]["env"]
-            self.assertEqual(command[-2:], ["claude", "go"])
-            self.assertEqual(environment["CLAUDE_CONFIG_DIR"], SECOND_ACCOUNT)
-            agentbus.open_window(self.db, self.project, "agy", "go")
-            self.assertEqual(popen.call_args[0][0][-3:], ["agy", "-i", "go"])
-            self.assertNotIn("CLAUDE_CONFIG_DIR", popen.call_args[1]["env"])
-            refused = agentbus.open_window(self.db, self.project, "reviewer", "go")
-            self.assertIn("claude, claude2, agy, agy2 or helper, not reviewer", refused)
+        answer, popen = self.open_with("claude2")
+        self.assertIn("Opened", answer)
+        command, environment = popen.call_args[0][0], popen.call_args[1]["env"]
+        self.assertEqual(command[0], "kitty")
+        self.assertEqual(command[-2:], ["claude", "go"])
+        self.assertEqual(environment["CLAUDE_CONFIG_DIR"], SECOND_ACCOUNT)
+        _, popen = self.open_with("agy")
+        self.assertEqual(popen.call_args[0][0][-3:], ["agy", "-i", "go"])
+        self.assertNotIn("CLAUDE_CONFIG_DIR", popen.call_args[1]["env"])
+        refused = agentbus.open_window(self.db, self.project, "reviewer", "go")
+        self.assertIn("claude, claude2, agy, agy2 or helper, not reviewer", refused)
+
+    def test_a_window_opened_from_a_systemd_unit_outlives_it(self):
+        _, popen = self.open_with("claude2", {"INVOCATION_ID": "1"})
+        self.assertEqual(popen.call_args[0][0][:5],
+                         ["systemd-run", "--user", "--scope", "--quiet", "kitty"])
+
+    def test_a_window_that_never_answers_is_not_called_open(self):
+        with mock.patch.object(agentbus.subprocess, "Popen"), \
+                mock.patch.object(agentbus, "kitty", lambda address, *args: False), \
+                mock.patch.object(agentbus.time, "sleep"):
+            answer = agentbus.open_window(self.db, self.project, "agy", "go")
+        self.assertIn("was not open after", answer)
 
     def test_delivery(self):
         agentbus.send(self.db, self.project, "claude", "agy", "take the shaders")
@@ -171,10 +195,11 @@ class AgentBusTest(unittest.TestCase):
             agentbus.send(self.db, self.project, "sam", "all", "lunch")
             self.assertEqual(typed.calls, [])  # only a message to the agent itself wakes it
             self.assertIn("woken", agentbus.send(self.db, self.project, "claude2", "agy", "take J"))
-            self.assertEqual(typed.calls, [(agentbus.window_address(self.project, "agy"),
-                                            ("send-text", agentbus.WAKE + "\r"))])
+            address = agentbus.window_address(self.project, "agy")
+            self.assertEqual(typed.calls, [(address, ("send-text", agentbus.WAKE)),
+                                           (address, ("send-key", "enter"))])
             agentbus.send(self.db, self.project, "claude2", "agy", "and K")
-            self.assertEqual(len(typed.calls), 1)  # woken once, until its turn ends again
+            self.assertEqual(len(typed.calls), 2)  # woken once, until its turn ends again
 
     def test_an_agent_that_is_not_woken_is_not_typed_into(self):
         with FakeKitty() as typed:
@@ -234,10 +259,51 @@ class AgentBusTest(unittest.TestCase):
             self.db.execute("UPDATE accounts SET out_until = ? WHERE name = 'agy'", (time.time() + 600,))
             self.assertEqual(agentbus.tick(self.db), [])  # still out
             self.db.execute("UPDATE accounts SET out_until = ? WHERE name = 'agy'", (time.time() - 1,))
-            self.assertEqual(agentbus.tick(self.db), ["agy on webapp"])
-            self.assertEqual(typed.calls, [(agentbus.window_address(self.project, "agy"),
-                                            ("send-text", agentbus.BACK + "\r"))])
+            self.assertEqual(agentbus.tick(self.db), ["woke agy on webapp"])
+            address = agentbus.window_address(self.project, "agy")
+            self.assertEqual(typed.calls, [(address, ("send-text", agentbus.BACK)),
+                                           (address, ("send-key", "enter"))])
             self.assertEqual(agentbus.tick(self.db), [])  # once
+
+    def test_an_agent_that_stopped_at_its_limit_is_woken_at_the_reset(self):
+        with FakeKitty() as typed:
+            agentbus.check_in(self.db, self.project, "claude2")
+            agentbus.record_status(self.db, self.project, "claude2", 30, 100, "week", time.time() + 600)
+            self.assertEqual(agentbus.tick(self.db), [])  # not reset yet
+            self.db.execute("UPDATE accounts SET resets = ? WHERE name = 'claude2'", (time.time() - 1,))
+            self.assertEqual(agentbus.tick(self.db), ["woke claude2 on webapp"])
+            self.assertEqual(len(typed.calls), 2)
+            self.assertEqual(agentbus.tick(self.db), [])  # once
+
+    def test_an_agent_whose_window_is_gone_gets_a_new_one_when_work_waits(self):
+        opened = []
+        def window(address, *args):  # no window until one is opened
+            return bool(opened) and args == ("ls",)
+        with mock.patch.object(agentbus, "kitty", window), \
+                mock.patch.object(agentbus.time, "sleep"), \
+                mock.patch.object(agentbus.subprocess, "Popen", side_effect=lambda command, **options: opened.append(command)) as popen:
+            agentbus.check_in(self.db, self.project, "agy")
+            # Earlier tests left agy messages on their projects.
+            self.db.execute("DELETE FROM members WHERE name = 'agy' AND project != ?", (self.project,))
+            self.db.execute("UPDATE accounts SET out_until = ? WHERE name = 'agy'", (time.time() - 1,))
+            self.assertEqual(agentbus.tick(self.db), [])  # nothing waits for it
+            popen.assert_not_called()
+            agentbus.write_note(self.db, self.project, "agy", "parser, branch agy/parser")
+            self.db.execute("UPDATE accounts SET out_until = ? WHERE name = 'agy'", (time.time() - 1,))
+            self.assertEqual(agentbus.tick(self.db), ["woke agy on webapp"])
+            self.assertEqual(popen.call_args[0][0][-1], agentbus.BACK)
+
+    def test_a_window_that_will_not_open_is_reported(self):
+        with mock.patch.object(agentbus, "kitty", lambda address, *args: False), \
+                mock.patch.object(agentbus.time, "sleep"), \
+                mock.patch.object(agentbus.subprocess, "Popen"):
+            agentbus.check_in(self.db, self.project, "agy2")
+            agentbus.write_note(self.db, self.project, "agy2", "docs pass")
+            self.db.execute("UPDATE accounts SET out_until = ? WHERE name = 'agy2'", (time.time() - 1,))
+            self.assertEqual(agentbus.tick(self.db),
+                             ["could not wake agy2 on webapp: its window would not open"])
+            notice = agentbus.take_unread(self.db, self.project, "claude")[-1]
+            self.assertIn("agy2's usage is back but its window would not open", notice[3])
 
     def test_claims(self):
         self.assertTrue(agentbus.claim(self.db, self.project, "claude2", "src/server/")[0])
