@@ -873,8 +873,10 @@ def hook_output(payload, name):
             set_idle(db, project, name, False)
         reason = delivery(project, rows, name)
         return {"decision": "continue" if antigravity else "block", "reason": reason}
+    # /clear leaves an empty prompt. Compaction resumes the running turn.
+    cleared = event == "SessionStart" and payload.get("source") == "clear"
     with transaction(db):
-        set_idle(db, project, name, False)  # a prompt, a tool call or a new session: it works
+        set_idle(db, project, name, cleared)
     if payload.get("agent_id"):  # a Claude Code subagent; the main session reads its own mail
         return None
 

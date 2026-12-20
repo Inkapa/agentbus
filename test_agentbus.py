@@ -207,6 +207,22 @@ class AgentBusTest(unittest.TestCase):
             self.assertEqual(agentbus.send(self.db, self.project, "claude", "helper", "take L"), "Sent.")
             self.assertEqual(typed.calls, [])
 
+    def test_clear_returns_to_a_wakeable_prompt(self):
+        with FakeKitty() as typed:
+            self.hook({"hook_event_name": "SessionStart", "source": "clear"})
+            result = agentbus.send(self.db, self.project, "agy", "claude", "review the change")
+            self.assertIn("woken", result)
+            self.assertEqual(len(typed.calls), 2)
+            self.hook({"hook_event_name": "UserPromptSubmit"})
+            agentbus.send(self.db, self.project, "agy", "claude", "one more file")
+            self.assertEqual(len(typed.calls), 2)
+
+    def test_compaction_keeps_the_turn_active(self):
+        with FakeKitty() as typed:
+            self.hook({"hook_event_name": "SessionStart", "source": "compact"})
+            agentbus.send(self.db, self.project, "agy", "claude", "review it")
+            self.assertEqual(typed.calls, [])
+
     def test_a_working_agent_is_not_typed_into(self):
         with FakeKitty() as typed:
             self.hook({"hook_event_name": "Stop"})
