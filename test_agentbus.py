@@ -595,6 +595,15 @@ class AgentBusTest(unittest.TestCase):
         self.assertIn("half done", board)
         self.assertIn("Released 1", self.run_script("release", "docs", env=env))
 
+    def test_shell_commands_outside_a_project_say_so(self):
+        elsewhere = tempfile.mkdtemp(dir=SCRATCH)
+        sent = subprocess.run([sys.executable, str(SCRIPT), "send", "--to", "claude", "done"], text=True,
+                              capture_output=True, cwd=elsewhere, env=INHERITED)
+        self.assertEqual(sent.returncode, 2)
+        self.assertIn("is not a project", sent.stderr)
+        self.assertIsNone(self.db.execute("SELECT 1 FROM messages").fetchone())
+        self.run_script("send", "--project", self.project, "--to", "claude", "done")
+
     def test_mcp(self):
         requests = [{"jsonrpc": "2.0", "id": 1, "method": "initialize",
                      "params": {"protocolVersion": "2025-06-18"}},

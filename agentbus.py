@@ -1191,6 +1191,10 @@ def main():
         return None
     project = project_of(args.project)
     db = connect()
+    if not (Path(project) / ".git").exists() and not db.execute(
+            "SELECT 1 FROM members WHERE project = ?", (project,)).fetchone():
+        # A message sent from some other folder would wait there with nobody to read it.
+        parser.error(f"{project} is not a project: run this in its repository, or add --project PATH")
     # Inside Claude Code the shell signs as the agent, so a session never posts as the human.
     name = getattr(args, "name", None)
     signer = agent_name(name) if name or os.environ.get("CLAUDECODE") else HUMAN
