@@ -16,13 +16,14 @@ named in a config file (README.md).
                                     project's Claude Code memory
   agentbus statusline               Claude Code status line: records context and usage, shows them
   agentbus send [--to NAME] [--ask] [--re NUMBER] TEXT
-                                    post from a shell, signed by the human outside an agent
+                                    post from a shell, signed by the agent it runs under, or the
+                                    human
   agentbus mark NUMBER WORD         say a message that asks is done, taken or refused
   agentbus log [-n N] [-f]          the project's messages, -f keeps following
   agentbus board                    agents, notes, claims and recent messages
   agentbus claim WHAT [--note N]    the MCP tools from a shell, for a session started before
-  agentbus release WHAT             the bus was registered; inside Claude Code they sign as
-  agentbus handoff TEXT             the agent, elsewhere as the human
+  agentbus release WHAT             the bus was registered, signed as send is
+  agentbus handoff TEXT
   agentbus wait [--as NAME]         block until a message for NAME arrives, and leave it unread;
                                     run in the background, it restarts a Claude Code window
                                     agentbus open did not start, and the Stop hook asks for one
@@ -301,6 +302,26 @@ def agent_name(given=None):
     if not candidates:
         return "claude"
     return max(candidates, key=lambda agent: len(agent["env"]))["name"]  # the first on a tie
+
+
+def agent_above():
+    """The agent whose program this process runs under, None under no agent's. It is read from
+    /proc, so off Linux only Claude Code's shells are told from the human's."""
+    programs = {}
+    for agent in AGENTS.values():
+        if agent["command"]:
+            programs.setdefault(Path(agent["command"][0]).name, agent["name"])
+    process = os.getppid()
+    try:
+        while process > 1:
+            # "pid (program) state parent ...", and a program's name may have brackets of its own.
+            program, _, rest = Path(f"/proc/{process}/stat").read_text().partition("(")[2].rpartition(")")
+            if program in programs:
+                return agent_name(programs[program])
+            process = int(rest.split()[1])
+    except OSError:
+        pass
+    return None
 
 
 def wakes(name):
@@ -1195,9 +1216,9 @@ def main():
             "SELECT 1 FROM members WHERE project = ?", (project,)).fetchone():
         # A message sent from some other folder would wait there with nobody to read it.
         parser.error(f"{project} is not a project: run this in its repository, or add --project PATH")
-    # Inside Claude Code the shell signs as the agent, so a session never posts as the human.
+    # An agent's shell signs as the agent, so a session never posts as the human.
     name = getattr(args, "name", None)
-    signer = agent_name(name) if name or os.environ.get("CLAUDECODE") else HUMAN
+    signer = agent_name(name) if name or os.environ.get("CLAUDECODE") else agent_above() or HUMAN
     if args.command == "send":
         print(send(db, project, signer, args.to, " ".join(args.text), args.ask, args.re))
     elif args.command == "mark":

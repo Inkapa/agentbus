@@ -591,9 +591,21 @@ class AgentBusTest(unittest.TestCase):
         self.assertIn("yours", self.run_script("claim", "docs", "--note", "pass", env=env))
         self.run_script("handoff", "docs pass, half done", env=env)
         board = self.run_script("board", env=env)
-        self.assertIn("docs: sam", board)
+        # Run by an agent, the tests' own shell is that agent's.
+        self.assertIn(f"docs: {agentbus.agent_above() or 'sam'}", board)
         self.assertIn("half done", board)
         self.assertIn("Released 1", self.run_script("release", "docs", env=env))
+
+    @unittest.skipUnless(Path("/proc/self/stat").exists(), "read from /proc")
+    def test_a_shell_under_an_agent_signs_as_it(self):
+        for program, home, name in [("helper", None, "helper"), ("agy", None, "agy"), ("agy", SECOND_HOME, "agy2")]:
+            shell = Path(tempfile.mkdtemp(dir=SCRATCH)) / program
+            shell.symlink_to(shutil.which("sh"))
+            environment = {**INHERITED, "CLAUDECODE": "", **({"HOME": home} if home else {})}
+            subprocess.run([str(shell), "-c", f'"{sys.executable}" "{SCRIPT}" send --to claude done; true'],
+                           cwd=self.project, env=environment, check=True, capture_output=True)
+            sender = self.db.execute("SELECT sender FROM messages ORDER BY id DESC").fetchone()[0]
+            self.assertEqual(sender, name)
 
     def test_shell_commands_outside_a_project_say_so(self):
         elsewhere = tempfile.mkdtemp(dir=SCRATCH)

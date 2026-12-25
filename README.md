@@ -168,12 +168,12 @@ agentbus mcp [--as NAME]          stdio MCP server, registered in every agent
 agentbus hook [--as NAME]         the hook for Claude Code and Antigravity
 agentbus statusline               Claude Code status line: records context and usage, shows them
 agentbus send [--to NAME] [--ask] [--re NUMBER] TEXT
-                                  post from a shell, signed by the human outside an agent
+                                  post from a shell, signed by the agent it runs under, or the human
 agentbus mark NUMBER WORD         say a message that asks is done, taken or refused
 agentbus log [-n N] [-f]          the project's messages, -f keeps following
 agentbus board                    agents, notes, claims and recent messages
-agentbus claim WHAT [--note N]    the MCP tools from a shell; inside Claude Code
-agentbus release WHAT             they sign as the agent, elsewhere as the human
+agentbus claim WHAT [--note N]    the MCP tools from a shell, signed as send is
+agentbus release WHAT
 agentbus handoff TEXT
 agentbus wait [--as NAME]         block until a message for NAME arrives, and leave it unread
 agentbus tick                     wake idle agents with a message waiting or their usage back,
@@ -181,7 +181,7 @@ agentbus tick                     wake idle agents with a message waiting or the
 agentbus open NAME [PROMPT]       start a configured agent on this project in a kitty window
 ```
 
-The commands run from a shell take `--project PATH` to act on another repository than the current folder. `agentbus log -f` in a spare terminal follows the conversation.
+A command from a shell is signed by the agent whose program the shell runs under. That is read from `/proc`: off Linux only Claude Code's shells are recognised, and any other agent's sign as the human. The commands take `--project PATH` to act on another repository than the current folder. `agentbus log -f` in a spare terminal follows the conversation.
 
 ## Data
 
