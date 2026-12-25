@@ -166,8 +166,17 @@ class AgentBusTest(unittest.TestCase):
         self.assertEqual(popen.call_args[0][0][:5],
                          ["systemd-run", "--user", "--scope", "--quiet", "kitty"])
 
+    def test_a_program_that_is_not_there_opens_no_window(self):
+        with mock.patch.object(agentbus.subprocess, "Popen") as popen, \
+                mock.patch.object(agentbus, "kitty", lambda address, *args: popen.called), \
+                mock.patch.object(agentbus.shutil, "which", return_value=None):
+            answer = agentbus.open_window(self.db, self.project, "agy", "go")
+        self.assertIn("agy is not installed", answer)
+        popen.assert_not_called()
+
     def test_a_window_that_never_answers_is_not_called_open(self):
         with mock.patch.object(agentbus.subprocess, "Popen"), \
+                mock.patch.object(agentbus.shutil, "which", return_value="/usr/bin/agy"), \
                 mock.patch.object(agentbus, "kitty", lambda address, *args: False), \
                 mock.patch.object(agentbus.time, "sleep"):
             answer = agentbus.open_window(self.db, self.project, "agy", "go")

@@ -525,7 +525,14 @@ def open_window(db, project, name, prompt):
     if kitty(address, "ls"):
         return f"{name} already has a window" + (", woken." if wake(db, project, name) else ".")
     environment = {key: os.environ[key] for key in WINDOW_ENVIRONMENT if key in os.environ}
+    # The agents install into ~/.local/bin, which a script's or a unit's PATH may not have.
+    environment["PATH"] = os.pathsep.join([environment.get("PATH", os.defpath),
+                                           os.path.expanduser("~/.local/bin")])
     environment.update(agent["env"])
+    program = agent["command"][0]
+    if not shutil.which(program, path=environment["PATH"]):
+        # kitty would stay open on its own error, which looks like a window that started.
+        return f"Could not open a window for {name}: {program} is not installed."
     command = ["kitty", "--title", name, "--directory", project, "--listen-on", address,
                "-o", "allow_remote_control=socket-only", *agent["command"], prompt]
     if os.environ.get("INVOCATION_ID") and shutil.which("systemd-run"):
