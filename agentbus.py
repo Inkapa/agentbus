@@ -15,18 +15,22 @@ named in a config file (README.md).
                                     on Antigravity's session start also the team rules and the
                                     project's Claude Code memory
   agentbus statusline               Claude Code status line: records context and usage, shows them
-  agentbus send [--to NAME] TEXT    post from a shell, signed by the human outside an agent
+  agentbus send [--to NAME] [--ask] [--re NUMBER] TEXT
+                                    post from a shell, signed by the human outside an agent
+  agentbus mark NUMBER WORD         say a message that asks is done, taken or refused
   agentbus log [-n N] [-f]          the project's messages, -f keeps following
   agentbus board                    agents, notes, claims and recent messages
   agentbus claim WHAT [--note N]    the MCP tools from a shell, for a session started before
   agentbus release WHAT             the bus was registered; inside Claude Code they sign as
   agentbus handoff TEXT             the agent, elsewhere as the human
-  agentbus wait [--as NAME]         block until a message for NAME arrives, print it and exit;
+  agentbus wait [--as NAME]         block until a message for NAME arrives, and leave it unread;
                                     run in the background, it restarts a Claude Code window
                                     agentbus open did not start, and the Stop hook asks for one
                                     while other agents are still working
-  agentbus tick                     wake every agent whose usage has come back since it ran out,
-                                    through its window, or a new one when work waits for it;
+  agentbus tick                     wake each idle agent with a message waiting, through its
+                                    window, and each whose usage has come back since it ran out,
+                                    in a new window when work waits for it; tell a sender what
+                                    was not received or not acted on;
                                     agentbus-tick.timer runs it every minute
   agentbus open NAME [PROMPT]       start a configured agent on this project in a kitty window of
                                     its own, with a clean environment; a message to an agent
@@ -66,6 +70,7 @@ MEMORY = HOME / ".claude" / "projects"
 SCHEMA_VERSION = 2
 NEWCOMER_BACKLOG = 3600  # an agent's first check-in on a project hands it the last hour only
 STALE = 2 * 3600         # a claim stops blocking once its owner has not checked in for this long
+NOTE_LENGTH = 8000       # how much of a handoff note a compacted or new session is handed
 NOTE_KEPT = 24 * 3600    # a handoff note or message older than this is not handed back
 CONTEXT_WARN = 70        # percent of the context window
 USAGE_WARN = 90          # percent of the account's 5-hour or weekly limit
@@ -167,6 +172,9 @@ How to work together:
   others if you run out of usage. Clear it when the task is done.
 - Message when you finish, hand something over or get stuck: what changed, where, what is left.
   Skip acknowledgements and thanks, they cost the others tokens and wake them for nothing.
+- Set ask when a message asks for something. It then waits until the other agent answers it (send
+  with its number in re) or marks it done, taken or refused (the mark tool, or `agentbus mark
+  NUMBER WORD` in a shell), and you are told when neither happens. Do the same for an ask you get.
 - A long session costs more on every turn. When your context runs high, finish the step, update
   your note and tell {Human} it is a good point for a fresh session.
 - Messages reach you on their own while you work and when you stop. To wait for a reply, call
@@ -196,6 +204,23 @@ IDLE_TABLE = ("CREATE TABLE IF NOT EXISTS idle (project TEXT, name TEXT, since R
 # when the wait ends on a message (Claude Code reruns a session when its background task ends).
 WAITING_TABLE = ("CREATE TABLE IF NOT EXISTS waiting (project TEXT, name TEXT, at REAL,"
                  " PRIMARY KEY (project, name))")
+# A wake typed into an idle window that no hook of the agent has answered yet.
+WOKEN_TABLE = ("CREATE TABLE IF NOT EXISTS woken (project TEXT, name TEXT, at REAL, tries INTEGER,"
+               " PRIMARY KEY (project, name))")
+# What became of a message addressed to one agent. received and shown are the first and the last
+# time it was put in front of the agent, mark what the agent did about it (MARKS, or "answered"),
+# again whether an ask is waiting to be shown once more (1) or has been (2), told how much of this
+# the sender has been told: that it was not received (1), or not acted on (2). An agent's cursor in
+# members is what counts for unread; a copy of this script from before this table moves it too.
+RECEIPTS_TABLE = ("CREATE TABLE IF NOT EXISTS receipts (message INTEGER PRIMARY KEY,"
+                  " asks INTEGER DEFAULT 0, received REAL DEFAULT 0, shown REAL DEFAULT 0,"
+                  " mark TEXT DEFAULT '', marked REAL DEFAULT 0, again INTEGER DEFAULT 0,"
+                  " told INTEGER DEFAULT 0)")
+MARKS = ("done", "taken", "refused")
+TELL_AFTER = 15 * 60     # a message not received for this long is reported to its sender
+ACT_AFTER = 10 * 60      # an ask an idle agent left alone for this long is shown again, then reported
+WAKE_AGAIN = 60          # seconds before an unanswered wake is typed again, doubled each time
+WAKE_AGAIN_MOST = 1800
 WAIT_BEAT = 10           # a wait that has not beaten for this long has ended
 WAIT_FIRST = ("Nothing can restart this window when a teammate's message comes (agentbus open did"
               " not start it), and others are still working. Before you stop, run `agentbus wait`"
@@ -215,7 +240,15 @@ TOOLS = [
      "description": f"Send a message to another agent ({', '.join(AGENTS)}), to {HUMAN}, or to all.",
      "inputSchema": {"type": "object", "required": ["to", "text"], "properties": {
          "to": {"type": "string", "description": f"{', '.join(AGENTS)}, {HUMAN} or all"},
-         "text": {"type": "string"}}}},
+         "text": {"type": "string"},
+         "ask": {"type": "boolean", "description": "the message asks for something: it stays open "
+                 "until it is answered or marked, and you are told when it isn't"},
+         "re": {"type": "integer", "description": "the number of the message this answers"}}}},
+    {"name": "mark",
+     "description": "Say what you did about a message that asks for something, by its number.",
+     "inputSchema": {"type": "object", "required": ["number", "word"], "properties": {
+         "number": {"type": "integer"},
+         "word": {"type": "string", "enum": list(MARKS)}}}},
     {"name": "inbox",
      "description": "Your unread messages on this project. Most reach you by themselves; "
                     "call this while waiting for a reply.",
@@ -321,15 +354,20 @@ def connect():
                 db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
     db.execute(IDLE_TABLE)
     db.execute(WAITING_TABLE)
+    db.execute(WOKEN_TABLE)
+    db.execute(RECEIPTS_TABLE)
     return db
 
 
 def join(db, project, name):
-    """Add name to the project and the accounts; a newcomer's cursor starts NEWCOMER_BACKLOG back."""
+    """Add name to the project and the accounts; a newcomer's cursor starts NEWCOMER_BACKLOG back,
+    or before the first message of the last day addressed to it."""
     now = time.time()
-    db.execute("INSERT OR IGNORE INTO members (project, name, last_id, at) VALUES (?, ?,"
-               " (SELECT COALESCE(MAX(id), 0) FROM messages WHERE project = ? AND at < ?), ?)",
-               (project, name, project, now - NEWCOMER_BACKLOG, now))
+    db.execute("INSERT OR IGNORE INTO members (project, name, last_id, at) VALUES (?, ?, MIN("
+               " (SELECT COALESCE(MAX(id), 0) FROM messages WHERE project = ? AND at < ?),"
+               " (SELECT COALESCE(MIN(id) - 1, 1 << 60) FROM messages WHERE project = ?"
+               " AND recipient = ? AND at > ?)), ?)",
+               (project, name, project, now - NEWCOMER_BACKLOG, project, name, now - NOTE_KEPT, now))
     db.execute("INSERT OR IGNORE INTO accounts (name) VALUES (?)", (name,))
 
 
@@ -341,8 +379,8 @@ def check_in(db, project, name):
 
 
 def take_unread(db, project, name, needs_direct=False):
-    """Messages for name or for all that it has not had yet, marked as had. With needs_direct,
-    nothing is taken unless one of them is addressed to name itself."""
+    """Messages for name or for all that it has not had yet, marked as had, after the asks it is
+    shown once more. With needs_direct, nothing is taken unless one is addressed to name itself."""
     with transaction(db):
         check_in(db, project, name)
         (cursor,) = db.execute("SELECT last_id FROM members WHERE project = ? AND name = ?",
@@ -350,11 +388,23 @@ def take_unread(db, project, name, needs_direct=False):
         rows = db.execute("SELECT id, sender, recipient, body, at FROM messages WHERE project = ?"
                           " AND id > ? AND sender != ? AND recipient IN (?, 'all') ORDER BY id",
                           (project, cursor, name, name)).fetchall()
-        if needs_direct and not any(row[2] == name for row in rows):
-            return []
         if rows:
+            last = rows[-1][0]
+        rows = db.execute("SELECT m.id, sender, recipient, body, at FROM messages m JOIN receipts r"
+                          " ON r.message = m.id WHERE project = ? AND recipient = ? AND again = 1"
+                          " AND mark = '' AND m.id <= ? ORDER BY m.id",
+                          (project, name, cursor)).fetchall() + rows
+        direct = [row[0] for row in rows if row[2] == name]
+        if needs_direct and not direct:
+            return []
+        if rows and rows[-1][0] > cursor:
             db.execute("UPDATE members SET last_id = ? WHERE project = ? AND name = ?",
-                       (rows[-1][0], project, name))
+                       (last, project, name))
+        now = time.time()
+        for number in direct:
+            db.execute("INSERT OR IGNORE INTO receipts (message) VALUES (?)", (number,))
+            db.execute("UPDATE receipts SET received = CASE received WHEN 0 THEN ? ELSE received END,"
+                       " shown = ?, again = again * 2 WHERE message = ?", (now, now, number))
     return rows
 
 
@@ -362,6 +412,34 @@ def unread_count(db, project, name):
     return db.execute("SELECT COUNT(*) FROM messages m JOIN members s ON s.project = m.project"
                       " AND s.name = ? WHERE m.project = ? AND m.id > s.last_id AND m.sender != ?"
                       " AND m.recipient IN (?, 'all')", (name, project, name, name)).fetchone()[0]
+
+
+def unread_direct(db, project, name):
+    """How many messages addressed to name itself wait to be put in front of it, and when the
+    oldest was sent."""
+    return db.execute("SELECT COUNT(*), MIN(m.at) FROM messages m JOIN members s"
+                      " ON s.project = m.project AND s.name = m.recipient LEFT JOIN receipts r"
+                      " ON r.message = m.id WHERE m.project = ? AND m.recipient = ?"
+                      " AND (m.id > s.last_id OR (r.again = 1 AND r.mark = ''))"
+                      " AND m.sender != m.recipient", (project, name)).fetchone()
+
+
+def outcome(db, number):
+    """What became of message number, for the board and the log; "" for one to all or the human."""
+    row = db.execute("SELECT m.at, m.id <= s.last_id, COALESCE(r.asks, 0), COALESCE(r.received, 0),"
+                     " COALESCE(r.mark, ''), COALESCE(r.marked, 0) FROM messages m LEFT JOIN members s"
+                     " ON s.project = m.project AND s.name = m.recipient LEFT JOIN receipts r"
+                     " ON r.message = m.id WHERE m.id = ? AND m.recipient NOT IN ('all', ?)",
+                     (number, HUMAN)).fetchone()
+    if not row:
+        return ""
+    at, had, asks, received, mark, marked = row
+    if mark:
+        return f"{mark} {clock(marked)}"
+    if not had:
+        return f"not received, sent {ago(at)}"
+    text = f"received {clock(received)}" if received else "received"
+    return text + (", not acted on" if asks else "")
 
 
 def clock(at):
@@ -377,17 +455,26 @@ def ago(at):
     return f"{minutes} min ago" if minutes < 90 else f"{minutes // 60} h ago"
 
 
-def format_message(row, reader=None, limit=None):
-    _, sender, recipient, body, at = row
+def format_message(row, reader=None, limit=None, became=""):
+    number, sender, recipient, body, at = row
     to = "you" if recipient == reader else recipient
     if limit and len(body) > limit:
         body = body[:limit] + "..."
-    return f"[{clock(at)}] {sender} to {to}: {body}"
+    return f"[{clock(at)}] #{number} {sender} to {to}" + (f" ({became})" if became else "") + f": {body}"
 
 
-def delivery(project, rows, name):
+def format_unread(db, rows, name):
+    asks = {number for number, in db.execute("SELECT message FROM receipts WHERE asks = 1 AND mark = ''")}
+    lines = [format_message(row, name, became="asks" if row[0] in asks else "") for row in rows]
+    if any(row[0] in asks for row in rows):
+        lines.append("A message that asks stays open until you answer it (send, with its number in re) "
+                     f"or run `agentbus mark NUMBER {'|'.join(MARKS)}`.")
+    return "\n".join(lines)
+
+
+def delivery(db, project, rows, name):
     return "\n".join([f"Messages for {name} from the other agents on {Path(project).name} (agentbus):",
-                      *(format_message(row, name) for row in rows),
+                      format_unread(db, rows, name),
                       "Answer with the agentbus send tool if an answer is needed."])
 
 
@@ -397,26 +484,53 @@ def away_until(db, name):
     return row[0] if row and row[0] > time.time() else None
 
 
-def send(db, project, sender, recipient, body):
-    recipient = (recipient or "all").strip().lower()
+def send(db, project, sender, recipient, body, ask=False, re=None):
+    """Posts a message and says what is known of it: whether it was received shows on the board."""
     body = body.strip()
     if not body:
         return "Nothing to send."
-    db.execute("INSERT INTO messages (project, sender, recipient, body, at) VALUES (?, ?, ?, ?, ?)",
-               (project, sender, recipient, body, time.time()))
+    if re:
+        asked = db.execute("SELECT sender FROM messages WHERE id = ? AND project = ? AND recipient = ?",
+                           (re, project, sender)).fetchone()
+        if not asked:
+            return f"Not sent: #{re} is not a message to {sender} on this project."
+        recipient = recipient or asked[0]
+    recipient = (recipient or "all").strip().lower()
+    with transaction(db):
+        number = db.execute("INSERT INTO messages (project, sender, recipient, body, at)"
+                            " VALUES (?, ?, ?, ?, ?)",
+                            (project, sender, recipient, body, time.time())).lastrowid
+        db.execute("INSERT INTO receipts (message, asks) VALUES (?, ?)", (number, bool(ask)))
+        if re:
+            mark(db, project, sender, re, "answered")
     check_in(db, project, sender)
     if recipient in ("all", HUMAN):
         return "Sent."
+    sent = f"Sent as #{number}, not received yet: {recipient}"
     back = away_until(db, recipient)
     if back:
-        return (f"Sent. {recipient} is out of usage until about {clock(back)} and reads it then; "
+        return (f"{sent} is out of usage until about {clock(back)} and reads it then; "
                 "another agent may be quicker.")
     if not db.execute("SELECT 1 FROM members WHERE project = ? AND name = ?",
                       (project, recipient)).fetchone():
-        return f"Sent. {recipient} has not checked in on this project yet and gets it when it does."
+        return f"{sent} has not checked in on this project and gets it when it does."
     if wake(db, project, recipient):
-        return f"Sent. {recipient} was idle and has been woken to read it."
-    return "Sent."
+        return f"{sent} was idle, and a prompt was typed into its window."
+    if not is_idle(db, project, recipient):
+        return f"{sent} is in the middle of a turn, and gets it after its next tool call."
+    if reachable(db, project, recipient):
+        return f"{sent} is idle, and is being started."
+    return f"{sent} has stopped and has no window to wake. It gets it once started again."
+
+
+def mark(db, project, name, number, word):
+    """name says what it did about message number, which closes an ask."""
+    if not db.execute("SELECT 1 FROM messages WHERE id = ? AND project = ? AND recipient = ?",
+                      (number, project, name)).fetchone():
+        return f"#{number} is not a message to {name} on this project."
+    db.execute("INSERT OR IGNORE INTO receipts (message) VALUES (?)", (number,))
+    db.execute("UPDATE receipts SET mark = ?, marked = ? WHERE message = ?", (word, time.time(), number))
+    return f"#{number} is marked {word}."
 
 
 def window_address(project, name):
@@ -439,7 +553,14 @@ def type_prompt(address, text):
     return kitty(address, "send-text", text) and kitty(address, "send-key", "enter")
 
 
+def is_idle(db, project, name):
+    return db.execute("SELECT 1 FROM idle WHERE project = ? AND name = ?",
+                      (project, name)).fetchone() is not None
+
+
 def set_idle(db, project, name, idle):
+    """Called from the agent's own hooks, so a wake typed before this has been answered."""
+    db.execute("DELETE FROM woken WHERE project = ? AND name = ?", (project, name))
     if idle:
         db.execute("INSERT OR REPLACE INTO idle (project, name, since) VALUES (?, ?, ?)",
                    (project, name, time.time()))
@@ -449,23 +570,33 @@ def set_idle(db, project, name, idle):
 
 def wake(db, project, name):
     """Types a prompt into name's window when its turn has ended, so a message never waits for
-    someone to notice. Only a window agentbus open started can be reached."""
-    if not db.execute("SELECT 1 FROM idle WHERE project = ? AND name = ?", (project, name)).fetchone():
+    someone to notice. Only a window agentbus open started can be reached. The agent stays idle
+    until one of its hooks runs, so a prompt that did not get through is typed again by tick.
+    An agent that is not idle is never typed into: its window may show a permission question,
+    which the Enter would answer."""
+    if not is_idle(db, project, name):
         return False
     if not wakes(name):
         return False
     if away_until(db, name):
         return False  # it would only fail; tick wakes it once its usage is back
+    typed_at, tries = db.execute("SELECT at, tries FROM woken WHERE project = ? AND name = ?",
+                                 (project, name)).fetchone() or (0, 0)
+    if tries and time.time() - typed_at < min(WAKE_AGAIN * 2 ** (tries - 1), WAKE_AGAIN_MOST):
+        return False  # typed already, and the agent may still be starting
     if not type_prompt(window_address(project, name), WAKE):
         return False
-    set_idle(db, project, name, False)
+    # A hook that answered while this was typing has ended the idle state already.
+    db.execute("INSERT OR REPLACE INTO woken (project, name, at, tries) SELECT project, name, ?, ?"
+               " FROM idle WHERE project = ? AND name = ?", (time.time(), tries + 1, project, name))
     return True
 
 
 def reachable(db, project, name):
     """Whether a message can restart name: an agentbus wait runs for it, or its window answers."""
     row = db.execute("SELECT at FROM waiting WHERE project = ? AND name = ?", (project, name)).fetchone()
-    return bool(row and time.time() - row[0] < WAIT_BEAT) or kitty(window_address(project, name), "ls")
+    return bool(row and time.time() - row[0] < WAIT_BEAT) or (
+        wakes(name) and kitty(window_address(project, name), "ls"))
 
 
 def others_working(db, project, name):
@@ -478,7 +609,77 @@ def others_working(db, project, name):
         (project, name, HUMAN, now, now - 3600, project)).fetchone() is not None
 
 
+def wake_unread(db):
+    """Wakes each idle agent that a message addressed to it still waits for. Returns a line for
+    each one woken."""
+    woken = []
+    for project, name in db.execute("SELECT project, name FROM idle").fetchall():
+        count, oldest = unread_direct(db, project, name)
+        if count and time.time() - oldest >= WAKE_AGAIN and wake(db, project, name):
+            woken.append(f"woke {name} on {Path(project).name} for a message sent {ago(oldest)}")
+    return woken
+
+
+def why_unread(db, project, name):
+    back = away_until(db, name)
+    if back:
+        return f"{name} is out of usage until about {clock(back)}"
+    (seen,) = db.execute("SELECT at FROM members WHERE project = ? AND name = ?", (project, name)).fetchone()
+    if not is_idle(db, project, name):
+        return (f"{name} is in the middle of a turn and was last seen {ago(seen)}: a long command, a "
+                "question on its screen, or a window that was closed")
+    if not reachable(db, project, name):
+        return f"{name} has stopped and has no window to wake"
+    (tries,) = db.execute("SELECT tries FROM woken WHERE project = ? AND name = ?",
+                          (project, name)).fetchone() or (0,)
+    return f"{name}'s window did not react to {tries} prompt{'s' * (tries != 1)}, and is prompted again"
+
+
+def follow_up(db):
+    """Tells a sender, once each, of a message that was not received (TELL_AFTER), and of an ask an
+    idle agent received, was shown once more and still left alone (ACT_AFTER). Returns a line for
+    each."""
+    now = time.time()
+    # Messages sent or read through a copy of this script from before the receipts.
+    db.execute("INSERT OR IGNORE INTO receipts (message) SELECT id FROM messages"
+               " WHERE at > ? AND sender != 'agentbus' AND recipient NOT IN ('all', ?)",
+               (now - TELL_AFTER, HUMAN))
+    db.execute("UPDATE receipts SET received = ?, shown = ? WHERE received = 0 AND message IN (SELECT"
+               " m.id FROM messages m JOIN members s ON s.project = m.project AND s.name = m.recipient"
+               " WHERE m.id <= s.last_id)", (now, now))
+    told = []
+    for number, project, sender, name, at, asks, received, shown, again, known in db.execute(
+            "SELECT m.id, m.project, sender, recipient, m.at, asks, received, shown, again, told"
+            " FROM receipts r JOIN messages m ON m.id = r.message JOIN members s"
+            " ON s.project = m.project AND s.name = m.recipient WHERE mark = '' AND told < 2"
+            " AND sender != 'agentbus' AND recipient != ? AND m.at > ? ORDER BY m.id",
+            (HUMAN, now - NOTE_KEPT)).fetchall():
+        if not received:
+            if known or now - at < TELL_AFTER:
+                continue
+            text, known = f"#{number}, sent {ago(at)}, is not received: {why_unread(db, project, name)}.", 1
+        elif asks and now - shown >= ACT_AFTER and is_idle(db, project, name) and again != 1:
+            if not again:
+                db.execute("UPDATE receipts SET again = 1 WHERE message = ?", (number,))
+                continue
+            text, known = (f"#{number} was received by {name} at {clock(received)} and shown again at "
+                           f"{clock(shown)}. {name} is idle and has not acted on it."), 2
+        else:
+            continue
+        db.execute("UPDATE receipts SET told = ? WHERE message = ?", (known, number))
+        db.execute("INSERT INTO messages (project, sender, recipient, body, at) VALUES (?, 'agentbus',"
+                   " ?, ?, ?)", (project, sender, text, now))
+        wake(db, project, sender)
+        told.append(f"told {sender} on {Path(project).name}: {text}")
+    return told
+
+
 def tick(db):
+    """What agentbus-tick.timer runs every minute."""
+    return follow_up(db) + wake_unread(db) + wake_returned(db)
+
+
+def wake_returned(db):
     """Wakes each agent whose usage came back since it ran out, so the work it had carries on
     with nobody there to restart it: through the window agentbus open started it in, or, when
     that window is gone, a new one on the project where it has a note or messages waiting.
@@ -598,6 +799,9 @@ def write_note(db, project, name, note):
     check_in(db, project, name)
     db.execute("UPDATE members SET note = ?, note_at = ? WHERE project = ? AND name = ?",
                (note.strip(), time.time(), project, name))
+    if len(note.strip()) > NOTE_LENGTH:
+        return (f"Note saved, but a new or compacted session gets its first {NOTE_LENGTH} characters"
+                " only: shorten it, or keep the details in a file it names.")
     return "Note saved." if note.strip() else "Note cleared."
 
 
@@ -628,6 +832,9 @@ def board(db, project):
             facts.append(f"{window} usage {usage:.0f}%" + (f" until {clock(resets)}" if resets else ""))
         if context is not None:
             facts.append(f"context {context:.0f}%")
+        unread, oldest = unread_direct(db, project, name)
+        if unread and name != HUMAN:
+            facts.append(f"{unread} unread, the oldest sent {ago(oldest)}")
         lines.append(f"  {name}: " + ", ".join(facts))
         if note and now - note_at < NOTE_KEPT:
             lines.append(f"    note ({clock(note_at)}): " + note.replace("\n", " ")[:300])
@@ -635,8 +842,15 @@ def board(db, project):
     lines += [f"  {what}: {owner}, {ago(at)}" + (f", {note}" if note else "")
               + ("" if live else f" (not blocking: {owner} away)")
               for what, owner, note, at, live in held]
+    open_asks = db.execute("SELECT m.id, sender, recipient, body, at FROM messages m JOIN receipts r"
+                           " ON r.message = m.id WHERE project = ? AND asks = 1 AND mark = ''"
+                           " AND at > ? AND recipient NOT IN ('all', ?) ORDER BY m.id",
+                           (project, now - NOTE_KEPT, HUMAN)).fetchall()
+    if open_asks:
+        lines.append("Asks not acted on:")
+        lines += ["  " + format_message(row, limit=100, became=outcome(db, row[0])) for row in open_asks]
     lines.append("Recent messages:" if recent else "Recent messages: none")
-    lines += ["  " + format_message(row, limit=300) for row in recent]
+    lines += ["  " + format_message(row, limit=300, became=outcome(db, row[0])) for row in recent]
     return "\n".join(lines)
 
 
@@ -657,12 +871,12 @@ def state(db, project, name):
         return ""
     lines = [f"Your agentbus state on {Path(project).name}, kept across compactions and sessions:"]
     if note:
-        lines += [f"Your handoff note, written at {clock(note_at)}:", note[:3000]]
+        lines += [f"Your handoff note, written at {clock(note_at)}:", note[:NOTE_LENGTH]]
     if held:
         lines.append("You hold: " + ", ".join(held))
     if recent:
         lines.append("Recent messages to or from you:")
-        lines += ["  " + format_message(row, name, limit=400) for row in recent]
+        lines += ["  " + format_message(row, name, limit=400, became=outcome(db, row[0])) for row in recent]
     lines += [f"{other} is out of usage until about {clock(until)}." for other, until in out]
     return "\n".join(lines)
 
@@ -773,10 +987,15 @@ def statusline(name):
 def call_tool(db, project, name, tool, args):
     """Run one MCP tool; returns (text, failed)."""
     if tool == "send":
-        return send(db, project, name, args.get("to"), args.get("text", "")), False
+        return send(db, project, name, args.get("to"), args.get("text", ""), args.get("ask"),
+                    args.get("re")), False
+    if tool == "mark":
+        if args.get("word") not in MARKS:
+            return f"Mark it {spoken_list(MARKS, 'or')}.", True
+        return mark(db, project, name, args.get("number"), args["word"]), False
     if tool == "inbox":
         rows = take_unread(db, project, name)
-        return "\n".join(format_message(row, name) for row in rows) or "No unread messages.", False
+        return format_unread(db, rows, name) or "No unread messages.", False
     if tool == "board":
         check_in(db, project, name)
         return board(db, project), False
@@ -850,20 +1069,25 @@ def hook_output(payload, name):
     project = project_of(payload.get("cwd") or os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd())
     db = connect()
 
+    if payload.get("agent_id"):  # a Claude Code subagent; the main session reads its own mail,
+        return None              # and may be idle while this one still works
+    join(db, project, name)
     if event == "StopFailure":  # Claude Code: the turn ended on an API error
+        with transaction(db):
+            set_idle(db, project, name, True)
         if payload.get("error") == "rate_limit" and reads_usage(name, "statusline"):
             mark_out(db, project, name)
         return None
     if event == "Stop":
+        # The turn is over: from here a message has to wake the agent (wake, from send). Marked
+        # before looking for one, so a message sent meanwhile is either found below or wakes it.
+        with transaction(db):
+            set_idle(db, project, name, True)
         if antigravity and payload.get("terminationReason") == "ERROR":
             error = str(payload.get("error", ""))
             if QUOTA_ERROR.search(error) and reads_usage(name, "quota-errors"):
                 mark_out(db, project, name, error)
             return None
-        # The turn is over: from here a message has to wake the agent (wake, from send). Marked
-        # before looking for one, so a message sent meanwhile is either found below or wakes it.
-        with transaction(db):
-            set_idle(db, project, name, True)
         # Only a message addressed to the agent itself restarts it, and only once per stop.
         if payload.get("stop_hook_active") or payload.get("continuationActive"):
             return None
@@ -878,14 +1102,14 @@ def hook_output(payload, name):
             return {"decision": "block", "reason": WAIT_FIRST}
         with transaction(db):
             set_idle(db, project, name, False)
-        reason = delivery(project, rows, name)
+        reason = delivery(db, project, rows, name)
         return {"decision": "continue" if antigravity else "block", "reason": reason}
-    # /clear leaves an empty prompt. Compaction resumes the running turn.
-    cleared = event == "SessionStart" and payload.get("source") == "clear"
-    with transaction(db):
-        set_idle(db, project, name, cleared)
-    if payload.get("agent_id"):  # a Claude Code subagent; the main session reads its own mail
-        return None
+    # /clear and a resumed session leave an empty prompt. A compaction changes nothing: it comes
+    # in the middle of a turn, or to a session that has been idle for long.
+    source = payload.get("source") if event == "SessionStart" else None
+    if source != "compact":
+        with transaction(db):
+            set_idle(db, project, name, source in ("clear", "resume"))
 
     parts = []
     if event == "SessionStart":  # new, resumed, cleared or compacted session
@@ -895,7 +1119,7 @@ def hook_output(payload, name):
         parts.append(state(db, project, name))
     rows = take_unread(db, project, name)
     if rows:
-        parts.append(delivery(project, rows, name))
+        parts.append(delivery(db, project, rows, name))
     parts += warnings(db, project, name)
     text = "\n\n".join(part for part in parts if part)
     if antigravity:
@@ -927,7 +1151,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     commands = parser.add_subparsers(dest="command", required=True)
     for command in ("mcp", "hook", "statusline", "send", "log", "board", "wait", "claim",
-                    "release", "handoff", "open", "tick"):
+                    "mark", "release", "handoff", "open", "tick"):
         sub = commands.add_parser(command)
         sub.add_argument("--project", default=os.getcwd(), help="a path in the project")
         if command not in ("log", "board", "open", "tick"):
@@ -936,8 +1160,13 @@ def main():
             sub.add_argument("agent", help="a configured agent")
             sub.add_argument("prompt", nargs="*")
         if command == "send":
-            sub.add_argument("--to", default="all")
+            sub.add_argument("--to")
+            sub.add_argument("--ask", action="store_true", help="it asks for something")
+            sub.add_argument("--re", type=int, metavar="NUMBER", help="the message it answers")
             sub.add_argument("text", nargs="+")
+        if command == "mark":
+            sub.add_argument("number", type=int)
+            sub.add_argument("word", choices=MARKS)
         if command in ("claim", "release"):
             sub.add_argument("what")
         if command == "claim":
@@ -966,7 +1195,9 @@ def main():
     name = getattr(args, "name", None)
     signer = agent_name(name) if name or os.environ.get("CLAUDECODE") else HUMAN
     if args.command == "send":
-        print(send(db, project, signer, args.to, " ".join(args.text)))
+        print(send(db, project, signer, args.to, " ".join(args.text), args.ask, args.re))
+    elif args.command == "mark":
+        print(mark(db, project, signer, args.number, args.word))
     elif args.command == "claim":
         print(claim(db, project, signer, args.what, args.note)[1])
     elif args.command == "release":
@@ -983,7 +1214,8 @@ def main():
     elif args.command == "wait":
         name = agent_name(args.name)
         try:
-            while not (rows := take_unread(db, project, name)):
+            join(db, project, name)
+            while not (count := unread_count(db, project, name)):
                 with transaction(db):
                     db.execute("INSERT OR REPLACE INTO waiting (project, name, at) VALUES (?, ?, ?)",
                                (project, name, time.time()))
@@ -991,18 +1223,19 @@ def main():
         finally:
             with transaction(db):
                 db.execute("DELETE FROM waiting WHERE project = ? AND name = ?", (project, name))
-        print(delivery(project, rows, name))
+        # They stay unread: this prints into a background task's output, which nobody has to open.
+        print(f"{count} unread for {name}. They come with your next tool call, or from inbox.")
     elif args.command == "log":
         rows = db.execute("SELECT id, sender, recipient, body, at FROM messages WHERE project = ?"
                           " ORDER BY id DESC LIMIT ?", (project, args.count)).fetchall()[::-1]
         for row in rows:
-            print(format_message(row), flush=True)
+            print(format_message(row, became=outcome(db, row[0])), flush=True)
         last = rows[-1][0] if rows else 0
         while args.follow:
             time.sleep(1)
             for row in db.execute("SELECT id, sender, recipient, body, at FROM messages"
                                   " WHERE project = ? AND id > ? ORDER BY id", (project, last)):
-                print(format_message(row), flush=True)
+                print(format_message(row, became=outcome(db, row[0])), flush=True)
                 last = row[0]
 
 

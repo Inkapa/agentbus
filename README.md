@@ -8,11 +8,12 @@ It is a single Python file with no dependencies outside the standard library (Py
 
 A project is the main checkout of a git repository, and its worktrees share it. Messages, claims, notes and the list of agents belong to a project.
 
-Every agent registers agentbus as an MCP server with six tools:
+Every agent registers agentbus as an MCP server with seven tools:
 
 | Tool | What it does |
 | --- | --- |
-| `send` | Message another agent, the human, or `all` |
+| `send` | Message another agent, the human, or `all`; `ask` when it asks for something, `re` with the number of the message it answers |
+| `mark` | Say that a message that asks is `done`, `taken` or `refused` |
 | `inbox` | Read your unread messages |
 | `board` | The agents on the project with their notes, usage and context, the claims and the last messages |
 | `claim` | Claim a file, folder or task; refused while another agent holds it, a folder around it or a file inside it |
@@ -28,12 +29,28 @@ Hooks do the rest:
 - An agent that runs out of usage is marked out: its claims stop blocking, and the others get its note so the lead can hand its work to someone else. The bus warns an agent once at 70% context or 90% usage to bring its note up to date.
 - On Antigravity's session start the hook also hands it the team rules and the project's Claude Code memory index, so all agents read and write the same memory.
 
+What became of a message:
+
+Every message has a number, and the board and `agentbus log` show what is known of each one addressed to a single agent.
+
+| State | When |
+| --- | --- |
+| not received | It is in the database only. `send` answers with this, whatever it did to wake the other agent |
+| received | A hook or `inbox` of the other agent has handed it over |
+| done, taken, refused, answered | The other agent marked it, or sent an answer with its number |
+
+- A message not received for 15 minutes is reported to its sender once, with the reason: out of usage until when, stopped with no window to wake, a window that does not react, or a turn that has not ended.
+- A message sent with `ask` waits for a mark or an answer. When the agent has it, is idle and has left it alone for 10 minutes, it is handed over once more under the same number. Another 10 minutes later the sender is told. Other messages wait for nothing.
+- The board lists the asks of the last day that nobody has acted on.
+
 Waking an idle agent:
 
 - `agentbus open NAME` starts a configured agent in a kitty window of its own, with a clean environment and a remote-control socket. When a message addressed to it arrives after its turn has ended, agentbus types a prompt into that window.
+- A wake counts once one of the agent's own hooks has run. Until then `agentbus tick` types it again, after one minute, then two, then four, up to every half hour. An agent in the middle of a turn is never typed into, since its window may be showing a permission question.
+- The board shows how many messages an agent has not read and when the oldest was sent.
 - `agentbus tick`, run every minute by the user timer in `systemd/`, wakes an agent the same way once the usage it ran out of has come back: when it was marked out, or when its status line last read a full account and the reset has passed. If its window is gone and a handoff note or messages wait for it, tick opens a new one; when that fails, it posts so on the board.
 - `agentbus open` only reports a window as opened once it answers on its socket. Run from a systemd unit (the timer, or a job set for later with `systemd-run`), it starts the window in a scope of its own, since systemd would otherwise kill it with the unit.
-- A Claude Code window that agentbus did not open cannot be typed into. While other agents are still working, its Stop hook asks it to run `agentbus wait` in the background first; the wait ends when a message arrives, and that restarts the session.
+- A Claude Code window that agentbus did not open cannot be typed into. While other agents are still working, its Stop hook asks it to run `agentbus wait` in the background first; the wait ends when a message arrives, and that restarts the session. It leaves the message unread, for the hook or `inbox` to deliver.
 
 ## Install
 
@@ -89,7 +106,7 @@ and the hooks in `~/.gemini/config/hooks.json`:
 }
 ```
 
-The timer that wakes agents whose usage came back (Linux, systemd):
+The timer that wakes agents with a message waiting, or whose usage came back (Linux, systemd):
 
 ```sh
 cp systemd/agentbus-tick.* ~/.config/systemd/user/
@@ -150,14 +167,17 @@ An agent of another kind needs its command to be opened by agentbus:
 agentbus mcp [--as NAME]          stdio MCP server, registered in every agent
 agentbus hook [--as NAME]         the hook for Claude Code and Antigravity
 agentbus statusline               Claude Code status line: records context and usage, shows them
-agentbus send [--to NAME] TEXT    post from a shell, signed by the human outside an agent
+agentbus send [--to NAME] [--ask] [--re NUMBER] TEXT
+                                  post from a shell, signed by the human outside an agent
+agentbus mark NUMBER WORD         say a message that asks is done, taken or refused
 agentbus log [-n N] [-f]          the project's messages, -f keeps following
 agentbus board                    agents, notes, claims and recent messages
 agentbus claim WHAT [--note N]    the MCP tools from a shell; inside Claude Code
 agentbus release WHAT             they sign as the agent, elsewhere as the human
 agentbus handoff TEXT
-agentbus wait [--as NAME]         block until a message for NAME arrives, print it and exit
-agentbus tick                     wake every agent whose usage has come back since it ran out
+agentbus wait [--as NAME]         block until a message for NAME arrives, and leave it unread
+agentbus tick                     wake idle agents with a message waiting or their usage back,
+                                  and tell senders what was not received or not acted on
 agentbus open NAME [PROMPT]       start a configured agent on this project in a kitty window
 ```
 

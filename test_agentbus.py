@@ -50,6 +50,9 @@ class FakeKitty:
         self.calls.append((address, args))
         return True
 
+    def prompts(self):
+        return sum(args[0] == "send-text" for _, args in self.calls)
+
     def __enter__(self):
         self.patch = mock.patch.object(agentbus, "kitty", self)
         self.patch.start()
@@ -103,6 +106,8 @@ class ConfigTest(unittest.TestCase):
 class AgentBusTest(unittest.TestCase):
     def setUp(self):
         self.db = agentbus.connect()
+        for (table,) in self.db.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall():
+            self.db.execute(f"DELETE FROM {table}")  # tick and the accounts reach past one project
         self.project = repository("webapp")
 
     def tearDown(self):
@@ -203,24 +208,24 @@ class AgentBusTest(unittest.TestCase):
             self.hook({"hookEventName": "Stop", "terminationReason": "NO_TOOL_CALL"}, "--as", "agy")
             agentbus.send(self.db, self.project, "sam", "all", "lunch")
             self.assertEqual(typed.calls, [])  # only a message to the agent itself wakes it
-            self.assertIn("woken", agentbus.send(self.db, self.project, "claude2", "agy", "take J"))
+            self.assertIn("typed into its window", agentbus.send(self.db, self.project, "claude2", "agy", "take J"))
             address = agentbus.window_address(self.project, "agy")
             self.assertEqual(typed.calls, [(address, ("send-text", agentbus.WAKE)),
                                            (address, ("send-key", "enter"))])
             agentbus.send(self.db, self.project, "claude2", "agy", "and K")
-            self.assertEqual(len(typed.calls), 2)  # woken once, until its turn ends again
+            self.assertEqual(typed.prompts(), 1)  # it is still starting on the first
 
     def test_an_agent_that_is_not_woken_is_not_typed_into(self):
         with FakeKitty() as typed:
             self.hook({"hookEventName": "Stop", "terminationReason": "NO_TOOL_CALL"}, "--as", "helper")
-            self.assertEqual(agentbus.send(self.db, self.project, "claude", "helper", "take L"), "Sent.")
+            self.assertIn("no window", agentbus.send(self.db, self.project, "claude", "helper", "take L"))
             self.assertEqual(typed.calls, [])
 
     def test_clear_returns_to_a_wakeable_prompt(self):
         with FakeKitty() as typed:
             self.hook({"hook_event_name": "SessionStart", "source": "clear"})
             result = agentbus.send(self.db, self.project, "agy", "claude", "review the change")
-            self.assertIn("woken", result)
+            self.assertIn("typed into its window", result)
             self.assertEqual(len(typed.calls), 2)
             self.hook({"hook_event_name": "UserPromptSubmit"})
             agentbus.send(self.db, self.project, "agy", "claude", "one more file")
@@ -232,11 +237,181 @@ class AgentBusTest(unittest.TestCase):
             agentbus.send(self.db, self.project, "agy", "claude", "review it")
             self.assertEqual(typed.calls, [])
 
+    def test_a_compaction_leaves_an_idle_session_wakeable(self):
+        with FakeKitty() as typed:
+            self.hook({"hook_event_name": "Stop"})
+            self.hook({"hook_event_name": "SessionStart", "source": "compact"})
+            self.assertIn("typed into its window", agentbus.send(self.db, self.project, "agy", "claude", "review it"))
+            self.assertEqual(typed.prompts(), 1)
+
+    def test_a_subagent_does_not_keep_its_stopped_session_from_being_woken(self):
+        with FakeKitty() as typed:
+            self.hook({"hook_event_name": "Stop"})
+            self.hook({"hook_event_name": "PostToolUse", "agent_id": "a1"})
+            self.assertIn("typed into its window", agentbus.send(self.db, self.project, "agy", "claude", "review it"))
+            self.assertEqual(typed.prompts(), 1)
+
+    def test_a_turn_that_ends_on_an_error_can_be_woken(self):
+        with FakeKitty() as typed:
+            self.hook({"hook_event_name": "StopFailure", "error": "server_error"})
+            self.hook({"hookEventName": "Stop", "terminationReason": "ERROR", "error": "lost"}, "--as", "agy")
+            agentbus.send(self.db, self.project, "sam", "claude", "review it")
+            agentbus.send(self.db, self.project, "sam", "agy", "and this")
+            self.assertEqual(typed.prompts(), 2)
+
+    def test_a_wake_nobody_answered_is_typed_again(self):
+        def later(seconds):
+            self.db.execute("UPDATE messages SET at = at - ?", (seconds,))
+            self.db.execute("UPDATE woken SET at = at - ?", (seconds,))
+
+        with FakeKitty() as typed:
+            self.hook({"hook_event_name": "Stop"})
+            agentbus.send(self.db, self.project, "agy", "claude", "review it")
+            agentbus.tick(self.db)
+            self.assertEqual(typed.prompts(), 1)  # a moment ago
+            later(agentbus.WAKE_AGAIN)
+            self.assertIn("woke claude", agentbus.tick(self.db)[0])
+            later(agentbus.WAKE_AGAIN)
+            self.assertEqual(agentbus.tick(self.db), [])  # the gap has doubled
+            later(agentbus.WAKE_AGAIN)
+            agentbus.tick(self.db)
+            self.assertEqual(typed.prompts(), 3)
+            self.hook({"hook_event_name": "UserPromptSubmit"})  # it got through, and hands it the message
+            self.hook({"hook_event_name": "Stop", "stop_hook_active": True})
+            later(agentbus.WAKE_AGAIN_MOST)
+            self.assertEqual(agentbus.tick(self.db), [])
+            self.assertEqual(typed.prompts(), 3)
+
+    def test_a_message_sent_during_a_restarted_turn_wakes_the_agent_after_it(self):
+        with FakeKitty() as typed:
+            agentbus.send(self.db, self.project, "agy", "claude", "review it")
+            self.hook({"hook_event_name": "Stop", "stop_hook_active": True})
+            self.db.execute("UPDATE messages SET at = at - ?", (agentbus.WAKE_AGAIN,))
+            agentbus.tick(self.db)
+            self.assertEqual(typed.prompts(), 1)
+
+    def number_of(self, text):
+        return self.db.execute("SELECT id FROM messages WHERE project = ? AND body = ?",
+                               (self.project, text)).fetchone()[0]
+
+    def notices(self, name):
+        return [row[3] for row in agentbus.take_unread(self.db, self.project, name) if row[1] == "agentbus"]
+
+    def test_a_message_that_is_not_received_is_reported_to_its_sender_once_with_the_reason(self):
+        self.hook({"hook_event_name": "Stop"})
+        agentbus.check_in(self.db, self.project, "agy2")
+        with FakeKitty() as typed:
+            agentbus.send(self.db, self.project, "agy", "claude", "review it")
+            agentbus.send(self.db, self.project, "agy", "agy2", "and this")
+            agentbus.tick(self.db)
+            self.assertEqual(self.notices("agy"), [])
+            self.db.execute("UPDATE messages SET at = at - ?", (agentbus.TELL_AFTER,))
+            agentbus.tick(self.db)
+            reasons = self.notices("agy")
+            self.assertEqual(len(reasons), 2)
+            self.assertIn(f"#{self.number_of('review it')}", reasons[0])
+            self.assertIn("did not react to 1 prompt,", reasons[0])
+            self.assertIn("middle of a turn", reasons[1])
+            agentbus.tick(self.db)
+            self.assertEqual(self.notices("agy"), [])
+            self.assertGreaterEqual(typed.prompts(), 1)
+        agentbus.mark_out(self.db, self.project, "agy2")
+        self.assertIn("out of usage until", agentbus.why_unread(self.db, self.project, "agy2"))
+        with mock.patch.object(agentbus, "kitty", return_value=False):
+            self.assertIn("no window", agentbus.why_unread(self.db, self.project, "claude"))
+
+    def test_an_ask_left_alone_is_shown_once_more_and_then_reported(self):
+        def later():
+            self.db.execute("UPDATE messages SET at = at - ?", (agentbus.ACT_AFTER,))
+            self.db.execute("UPDATE receipts SET shown = shown - ? WHERE shown > 0", (agentbus.ACT_AFTER,))
+
+        prompt = {"hook_event_name": "UserPromptSubmit"}
+        with FakeKitty() as typed:
+            agentbus.send(self.db, self.project, "agy", "claude", "review it", ask=True)
+            agentbus.send(self.db, self.project, "agy", "claude", "the build is green")
+            shown = self.hook(prompt)["hookSpecificOutput"]["additionalContext"]
+            self.assertIn("agy to you (asks): review it", shown)
+            self.assertIn("agy to you: the build is green", shown)
+            later()
+            agentbus.tick(self.db)
+            self.assertEqual(typed.prompts(), 0)  # it is still at work, on this for all we know
+            self.hook({"hook_event_name": "Stop", "stop_hook_active": True})
+            agentbus.tick(self.db)
+            self.assertEqual(typed.prompts(), 1)
+            shown = self.hook(prompt)["hookSpecificOutput"]["additionalContext"]
+            self.assertIn(f"#{self.number_of('review it')} agy to you (asks)", shown)  # its own number
+            self.assertNotIn("build is green", shown)
+            self.assertIsNone(self.hook(prompt))
+            self.hook({"hook_event_name": "Stop", "stop_hook_active": True})
+            self.assertEqual(self.notices("agy"), [])
+            later()
+            agentbus.tick(self.db)
+            self.assertIn("has not acted on it", self.notices("agy")[0])
+            later()
+            agentbus.tick(self.db)
+            self.assertEqual(self.notices("agy"), [])
+
+    def test_a_mark_or_an_answer_closes_an_ask(self):
+        for text in ("one", "two"):
+            agentbus.send(self.db, self.project, "agy", "claude", text, ask=True)
+        one, two = self.number_of("one"), self.number_of("two")
+        self.assertIn("not received", agentbus.board(self.db, self.project))
+        agentbus.take_unread(self.db, self.project, "claude")
+        self.assertEqual(agentbus.board(self.db, self.project).count("not acted on): "), 4)
+        call = lambda name, tool, **args: agentbus.call_tool(self.db, self.project, name, tool, args)
+        self.assertIn("marked taken", call("claude", "mark", number=one, word="taken")[0])
+        self.assertTrue(call("claude", "mark", number=two, word="maybe")[1])
+        self.assertIn("not a message to codex", call("codex", "mark", number=two, word="done")[0])
+        self.assertIn("Not sent", call("codex", "send", text="here", re=two)[0])
+        call("claude", "send", text="here", re=two)
+        board = agentbus.board(self.db, self.project)
+        self.assertNotIn("Asks", board)
+        self.assertIn("(taken ", board)
+        self.assertIn("(answered ", board)
+        self.assertEqual(agentbus.take_unread(self.db, self.project, "agy")[-1][3], "here")  # to who asked
+
+    def test_messages_through_an_older_copy_are_followed_too(self):
+        agentbus.join(self.db, self.project, "claude")
+        for text in ("read", "unread"):  # such a copy knows of messages and cursors only
+            self.db.execute("INSERT INTO messages (project, sender, recipient, body, at) VALUES (?, 'agy',"
+                            " 'claude', ?, ?)", (self.project, text, time.time() - 120))
+        self.db.execute("UPDATE members SET last_id = ? WHERE project = ? AND name = 'claude'",
+                        (self.number_of("read"), self.project))
+        agentbus.tick(self.db)
+        self.assertIn("received", agentbus.outcome(self.db, self.number_of("read")))
+        self.assertIn("not received", agentbus.outcome(self.db, self.number_of("unread")))
+        self.db.execute("UPDATE messages SET at = at - ?", (agentbus.TELL_AFTER,))
+        agentbus.tick(self.db)
+        self.assertEqual(len(self.notices("agy")), 1)
+
+    def test_a_newcomer_gets_what_was_sent_to_it_before_it_came(self):
+        for recipient, text in (("all", "long ago"), ("claude3", "take M")):
+            agentbus.send(self.db, self.project, "claude", recipient, text)
+        self.db.execute("UPDATE messages SET at = at - ?", (2 * agentbus.NEWCOMER_BACKLOG,))
+        rows = agentbus.take_unread(self.db, self.project, "claude3")
+        self.assertEqual([row[3] for row in rows], ["take M"])
+
+    def test_what_is_unread_shows_on_the_board_and_to_the_sender(self):
+        self.hook({"hook_event_name": "Stop"})
+        with mock.patch.object(agentbus, "kitty", return_value=False):
+            self.assertIn("no window to wake", agentbus.send(self.db, self.project, "agy", "claude", "review it"))
+        self.db.execute("UPDATE messages SET at = at - 1200")
+        self.assertIn("1 unread, the oldest sent 20 min ago", agentbus.board(self.db, self.project))
+        agentbus.take_unread(self.db, self.project, "claude")
+        self.assertNotIn("unread", agentbus.board(self.db, self.project))
+
+    def test_a_note_longer_than_a_session_gets_back_says_so(self):
+        self.assertEqual(agentbus.write_note(self.db, self.project, "claude", "step 2"), "Note saved.")
+        self.assertIn("shorten", agentbus.write_note(self.db, self.project, "claude",
+                                                     "x" * (agentbus.NOTE_LENGTH + 1)))
+
     def test_a_working_agent_is_not_typed_into(self):
         with FakeKitty() as typed:
             self.hook({"hook_event_name": "Stop"})
             self.hook({"hook_event_name": "UserPromptSubmit"})
-            self.assertEqual(agentbus.send(self.db, self.project, "agy", "claude", "done"), "Sent.")
+            self.assertIn("middle of a turn", agentbus.send(self.db, self.project, "agy", "claude", "done"))
+            self.db.execute("UPDATE messages SET at = at - 3600")
+            agentbus.tick(self.db)
             self.assertEqual(typed.calls, [])
 
     def test_a_message_found_at_stop_restarts_without_typing(self):
@@ -272,11 +447,13 @@ class AgentBusTest(unittest.TestCase):
                 time.sleep(0.1)
             self.assertTrue(agentbus.reachable(self.db, self.project, "claude2"))
             agentbus.send(self.db, self.project, "agy", "claude2", "AA done")
-            self.assertIn("AA done", wait.communicate(timeout=10)[0])
+            self.assertIn("1 unread", wait.communicate(timeout=10)[0])
         finally:
             wait.kill()
             wait.stdout.close()
         self.assertIsNone(self.db.execute("SELECT 1 FROM waiting").fetchone())
+        # Nobody has to open what a background task printed, so the message is still to be read.
+        self.assertIn("AA done", agentbus.call_tool(self.db, self.project, "claude2", "inbox", {})[0])
 
     def test_an_agent_whose_usage_came_back_is_woken(self):
         with FakeKitty() as typed:

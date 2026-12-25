@@ -1,5 +1,5 @@
 [Unit]
-Description=Wake agentbus agents whose usage has come back
+Description=Wake agentbus agents with a message waiting or their usage back
 
 [Service]
 Type=oneshot
