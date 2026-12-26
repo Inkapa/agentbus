@@ -662,10 +662,10 @@ def wrongly_away(db, project, name, text):
     sentences = re.split(r"(?<=[.!?])\s+|\n", text)
     others = [other for (other,) in db.execute("SELECT name FROM members WHERE project = ? AND name NOT IN"
                                                " (?, ?)", (project, name, HUMAN))]
-    # Between the name and the word stands no other agent's name, and right before the word no "not".
+    # Between the name and the word stands no other agent's name, and right before the word no "not" or "was".
     anyone = "|".join(map(re.escape, others))
     return [other for other in others if at_work(db, project, other) and any(
-        re.search(rf"\b{re.escape(other)}\b(?:(?!\b(?:{anyone})\b)[^;])*(?<!not )(?<!n't )(?<!never )\b({AWAY_WORDS})\b",
+        re.search(rf"\b{re.escape(other)}\b(?:(?!\b(?:{anyone})\b)[^;])*(?<!not )(?<!n't )(?<!never )(?<!was )\b({AWAY_WORDS})\b",
                   sentence, re.IGNORECASE)
         for sentence in sentences)]
 
