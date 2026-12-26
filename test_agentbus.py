@@ -601,6 +601,7 @@ class AgentBusTest(unittest.TestCase):
         self.assertIn("claude2 (seen just now)", answer["reason"])
         for text in ("agy has stopped.", "claude2 took the tests and agy has stopped.", "claude2 isn't paused.",
                      "I said claude2 was paused, from an old note.",
+                     "claude2 had stopped at 19:38 and has work again.",
                      "claude2 is at work. The build stopped."):
             self.assertNotIn("Your reply says", str(stop(text)), text)
 
