@@ -341,7 +341,7 @@ class AgentBusTest(unittest.TestCase):
             shown = self.hook(prompt)["hookSpecificOutput"]["additionalContext"]
             self.assertIn(f"#{self.number_of('review it')} agy to you (asks)", shown)  # its own number
             self.assertNotIn("build is green", shown)
-            self.assertIsNone(self.hook(prompt))
+            self.assertNotIn("Messages for", str(self.hook(prompt)))
             self.hook({"hook_event_name": "Stop", "stop_hook_active": True})
             self.assertEqual(self.notices("agy"), [])
             later()
@@ -576,6 +576,32 @@ class AgentBusTest(unittest.TestCase):
         self.assertIn("step 2 of 4", text)
         self.assertEqual(text.count("page part done"), 1)
         self.assertEqual(text.count("and the tests"), 1)
+
+    def test_who_is_at_work_is_said_at_every_prompt(self):
+        agentbus.write_note(self.db, self.project, "claude", "claude2 is paused")
+        agentbus.join(self.db, self.project, "claude2")
+        agentbus.join(self.db, self.project, "agy")
+        with agentbus.transaction(self.db):
+            agentbus.set_idle(self.db, self.project, "agy", True)
+        for event in ({"hook_event_name": "SessionStart", "source": "compact"}, {"hook_event_name": "UserPromptSubmit"}):
+            text = self.hook(event)["hookSpecificOutput"]["additionalContext"]
+            self.assertIn("At work now: claude2 (seen just now). Not at work: agy (seen just now).", text)
+
+    def test_a_reply_that_calls_an_agent_at_work_stopped_is_sent_back(self):
+        agentbus.join(self.db, self.project, "claude2")
+        agentbus.join(self.db, self.project, "agy")
+        with agentbus.transaction(self.db):
+            agentbus.set_idle(self.db, self.project, "agy", True)
+
+        def stop(text):
+            return self.hook({"hook_event_name": "Stop", "last_assistant_message": text})
+
+        answer = stop("Pushed. claude2 is still paused, so its fix waits.")
+        self.assertEqual(answer["decision"], "block")
+        self.assertIn("claude2 (seen just now)", answer["reason"])
+        for text in ("agy has stopped.", "claude2 took the tests and agy has stopped.", "claude2 isn't paused.",
+                     "claude2 is at work. The build stopped."):
+            self.assertNotIn("Your reply says", str(stop(text)), text)
 
     def test_statusline(self):
         status = {"cwd": self.project, "context_window": {"used_percentage": 81.4},

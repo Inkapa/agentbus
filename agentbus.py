@@ -220,6 +220,8 @@ RECEIPTS_TABLE = ("CREATE TABLE IF NOT EXISTS receipts (message INTEGER PRIMARY 
 MARKS = ("done", "taken", "refused")
 TELL_AFTER = 15 * 60     # a message not received for this long is reported to its sender
 ACT_AFTER = 10 * 60      # an ask an idle agent left alone for this long is shown again, then reported
+AT_WORK = 600            # seconds since an agent in a turn was seen, for it to be called at work
+AWAY_WORDS = r"paused|stopped|on hold|idle|not running|en pause|arrêté"
 WAKE_AGAIN = 60          # seconds before an unanswered wake is typed again, doubled each time
 WAKE_AGAIN_MOST = 1800
 WAIT_BEAT = 10           # a wait that has not beaten for this long has ended
@@ -630,6 +632,44 @@ def others_working(db, project, name):
         (project, name, HUMAN, now, now - 3600, project)).fetchone() is not None
 
 
+def whereabouts(db, project, name):
+    """How each other agent is right now, in a line, for an agent about to speak of them: its own
+    note and the messages it read say how they were. Those away for a day are left out."""
+    now, working, away = time.time(), [], []
+    for other, at in db.execute("SELECT name, at FROM members WHERE project = ? AND name NOT IN (?, ?)"
+                                " AND at > ? ORDER BY at DESC",
+                                (project, name, HUMAN, now - 86400)).fetchall():
+        back = away_until(db, other)
+        if back:
+            away.append(f"{other} (out of usage until about {clock(back)})")
+        elif at_work(db, project, other):
+            working.append(f"{other} (seen {ago(at)})")
+        else:
+            away.append(f"{other} (seen {ago(at)})")
+    return " ".join(f"{title}: {', '.join(agents)}." for title, agents in
+                    (("At work now", working), ("Not at work", away)) if agents)
+
+
+def at_work(db, project, name):
+    """Whether name is in a turn that showed signs of life lately. A long command shows none."""
+    (seen,) = db.execute("SELECT COALESCE(MAX(at), 0) FROM members WHERE project = ? AND name = ?",
+                         (project, name)).fetchone()
+    return time.time() - seen < AT_WORK and not is_idle(db, project, name)
+
+
+def wrongly_away(db, project, name, text):
+    """The agents that a reply of name's calls paused or stopped while they are at work."""
+    sentences = re.split(r"(?<=[.!?])\s+|\n", text)
+    others = [other for (other,) in db.execute("SELECT name FROM members WHERE project = ? AND name NOT IN"
+                                               " (?, ?)", (project, name, HUMAN))]
+    # Between the name and the word stands no other agent's name, and right before the word no "not".
+    anyone = "|".join(map(re.escape, others))
+    return [other for other in others if at_work(db, project, other) and any(
+        re.search(rf"\b{re.escape(other)}\b(?:(?!\b(?:{anyone})\b)[^;])*(?<!not )(?<!n't )(?<!never )\b({AWAY_WORDS})\b",
+                  sentence, re.IGNORECASE)
+        for sentence in sentences)]
+
+
 def wake_unread(db):
     """Wakes each idle agent that a message addressed to it still waits for. Returns a line for
     each one woken."""
@@ -877,7 +917,7 @@ def board(db, project):
 
 def state(db, project, name):
     """What name needs back after a compaction or in a new session: its note, its claims, the
-    recent messages to or from it, and who is out. Empty when there is nothing."""
+    recent messages to or from it. Empty when there is nothing."""
     note, note_at = note_of(db, project, name)
     held = [what for what, owner, *_ in claims(db, project) if owner == name]
     # Messages it already had; unread ones are delivered after this.
@@ -886,9 +926,7 @@ def state(db, project, name):
                         " last_id FROM members WHERE project = ? AND name = ?)"
                         " ORDER BY id DESC LIMIT 6",
                         (project, time.time() - NOTE_KEPT, name, name, project, name)).fetchall()[::-1]
-    out = db.execute("SELECT name, out_until FROM accounts WHERE out_until > ? AND name != ?",
-                     (time.time(), name)).fetchall()
-    if not (note or held or recent or out):
+    if not (note or held or recent):
         return ""
     lines = [f"Your agentbus state on {Path(project).name}, kept across compactions and sessions:"]
     if note:
@@ -898,7 +936,6 @@ def state(db, project, name):
     if recent:
         lines.append("Recent messages to or from you:")
         lines += ["  " + format_message(row, name, limit=400, became=outcome(db, row[0])) for row in recent]
-    lines += [f"{other} is out of usage until about {clock(until)}." for other, until in out]
     return "\n".join(lines)
 
 
@@ -1114,6 +1151,12 @@ def hook_output(payload, name):
             return None
         if antigravity and payload.get("terminationReason") != "NO_TOOL_CALL":
             return None
+        wrong = wrongly_away(db, project, name, payload.get("last_assistant_message") or "")
+        if wrong:
+            with transaction(db):
+                set_idle(db, project, name, False)
+            return {"decision": "block", "reason": f"Your reply says {spoken_list(wrong, 'and')} stopped or "
+                    f"waits. {whereabouts(db, project, name)} Correct it in your reply."}
         rows = take_unread(db, project, name, needs_direct=True)
         if not rows:
             if antigravity or not others_working(db, project, name) or reachable(db, project, name):
@@ -1141,6 +1184,8 @@ def hook_output(payload, name):
     rows = take_unread(db, project, name)
     if rows:
         parts.append(delivery(db, project, rows, name))
+    if event in ("SessionStart", "UserPromptSubmit"):
+        parts.append(whereabouts(db, project, name))
     parts += warnings(db, project, name)
     text = "\n\n".join(part for part in parts if part)
     if antigravity:
