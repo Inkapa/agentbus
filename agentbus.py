@@ -211,6 +211,9 @@ WAITING_TABLE = ("CREATE TABLE IF NOT EXISTS waiting (project TEXT, name TEXT, a
 # A wake typed into an idle window that no hook of the agent has answered yet.
 WOKEN_TABLE = ("CREATE TABLE IF NOT EXISTS woken (project TEXT, name TEXT, at REAL, tries INTEGER,"
                " PRIMARY KEY (project, name))")
+# A Codex agent woken because its usage was back, until its record shows a turn that got past the
+# limit: tries counts the prompts typed for it.
+RETURNED_TABLE = ("CREATE TABLE IF NOT EXISTS returned (name TEXT PRIMARY KEY, tries INTEGER)")
 # What became of a message addressed to one agent. received and shown are the first and the last
 # time it was put in front of the agent, mark what the agent did about it (MARKS, or "answered"),
 # again whether an ask is waiting to be shown once more (1) or has been (2), told how much of this
@@ -228,6 +231,7 @@ AWAY_WORDS = r"paused|stopped|on hold|idle|not running|en pause|arrêté"
 ENTER_PAUSE = 0.5       # seconds between a prompt typed into a window and its Enter
 WAKE_AGAIN = 60          # seconds before an unanswered wake is typed again, doubled each time
 WAKE_AGAIN_MOST = 1800
+RETURN_AGAIN = 3         # times an agent back at its limit is prompted again, a minute apart
 WAIT_BEAT = 10           # a wait that has not beaten for this long has ended
 WAIT_FIRST = ("Nothing can restart this window when a teammate's message comes (agentbus open did"
               " not start it), and others are still working. Before you stop, run `agentbus wait`"
@@ -382,6 +386,7 @@ def connect():
     db.execute(IDLE_TABLE)
     db.execute(WAITING_TABLE)
     db.execute(WOKEN_TABLE)
+    db.execute(RETURNED_TABLE)
     db.execute(RECEIPTS_TABLE)
     return db
 
@@ -617,10 +622,15 @@ def wake(db, project, name):
         return False  # typed already, and the agent may still be starting
     if not type_prompt(window_address(project, name), WAKE):
         return False
-    # A hook that answered while this was typing has ended the idle state already.
-    db.execute("INSERT OR REPLACE INTO woken (project, name, at, tries) SELECT project, name, ?, ?"
-               " FROM idle WHERE project = ? AND name = ?", (time.time(), tries + 1, project, name))
+    note_woken(db, project, name, tries + 1)
     return True
+
+
+def note_woken(db, project, name, tries):
+    """Notes a prompt typed into name's window, so the next one gives it time to answer. A hook
+    that answered while it was typed has ended the idle state already."""
+    db.execute("INSERT OR REPLACE INTO woken (project, name, at, tries) SELECT project, name, ?, ?"
+               " FROM idle WHERE project = ? AND name = ?", (time.time(), tries, project, name))
 
 
 def reachable(db, project, name):
@@ -767,13 +777,15 @@ def codex_limit(home):
         ended = datetime.fromtimestamp(last["completed_at"])
         at = datetime.strptime(hour, "%I:%M %p").time()
         date = datetime.strptime(f"{day} {year}", "%b %d %Y").date() if day else ended.date()
-        return project_of(session["cwd"]), datetime.combine(date, at).timestamp()
+        # It names the minute, and the usage is back somewhere in it.
+        return project_of(session["cwd"]), datetime.combine(date, at).timestamp() + 60
     return None
 
 
 def mark_codex_out(db):
     """Marks each Codex agent out whose turn ended at its usage limit, so the lead knows and it is
-    woken when its usage is back. Returns a line for each."""
+    woken when its usage is back. One that was woken and is at its limit still, for a time that has
+    passed, is woken again. Returns a line for each marked out or given up."""
     marked = []
     for name, agent in AGENTS.items():
         if agent["kind"] != "codex" or away_until(db, name):
@@ -783,20 +795,45 @@ def mark_codex_out(db):
         except (OSError, ValueError, KeyError) as error:  # the record's form is Codex's to change
             print(f"agentbus: {name}'s record: {error!r}", file=sys.stderr)
             continue
-        if limit and limit[1] > time.time():
-            project, back = limit
+        if not limit:
+            db.execute("DELETE FROM returned WHERE name = ?", (name,))
+            continue
+        project, back = limit
+        if back <= time.time():
+            marked += return_again(db, project, name, back)
+        else:
             with transaction(db):
                 join(db, project, name)
                 db.execute("UPDATE accounts SET resets = ? WHERE name = ?", (back, name))
                 mark_out(db, project, name)
                 set_idle(db, project, name, True)
+                db.execute("DELETE FROM returned WHERE name = ?", (name,))
             marked.append(f"{name} on {Path(project).name} is out of usage until about {clock(back)}")
     return marked
 
 
+def return_again(db, project, name, back):
+    """Has wake_returned prompt name once more: its last turn ended at its limit though it was woken
+    at back. After RETURN_AGAIN times everybody is told, in the line returned too."""
+    (tries,) = db.execute("SELECT tries FROM returned WHERE name = ?", (name,)).fetchone() or (0,)
+    if not tries:
+        return []  # not woken from here: a session someone left at its limit
+    with transaction(db):
+        if tries <= RETURN_AGAIN:
+            set_idle(db, project, name, True)
+            db.execute("UPDATE accounts SET out_until = ? WHERE name = ?", (back, name))
+            return []
+        db.execute("DELETE FROM returned WHERE name = ?", (name,))
+        text = f"{name}'s usage should be back, but {tries} prompts did not restart it: look at its window."
+        db.execute("INSERT INTO messages (project, sender, recipient, body, at)"
+                   " VALUES (?, 'agentbus', 'all', ?, ?)", (project, text, time.time()))
+    return [f"on {Path(project).name}: {text}"]
+
+
 def tick(db):
-    """What agentbus-tick.timer runs every minute."""
-    return mark_codex_out(db) + follow_up(db) + wake_unread(db) + wake_returned(db)
+    """What agentbus-tick.timer runs every minute. An agent whose usage is back gets that prompt
+    first, and no other behind it."""
+    return mark_codex_out(db) + wake_returned(db) + follow_up(db) + wake_unread(db)
 
 
 def wake_returned(db):
@@ -831,6 +868,10 @@ def wake_returned(db):
                     reached = None
         if reached:
             woken.append(f"woke {name} on {Path(reached).name}")
+            note_woken(db, reached, name, 1)
+            if AGENTS[name]["kind"] == "codex":
+                db.execute("INSERT INTO returned (name, tries) VALUES (?, 1)"
+                           " ON CONFLICT (name) DO UPDATE SET tries = tries + 1", (name,))
         # The status line gives the account's usage again once the agent runs.
         db.execute("UPDATE accounts SET out_until = 0, usage = NULL WHERE name = ?", (name,))
     return woken

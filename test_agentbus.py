@@ -557,21 +557,26 @@ class AgentBusTest(unittest.TestCase):
             self.assertIn("out of usage", agentbus.send(self.db, self.project, "claude2", "agy", "take AF"))
             self.assertEqual(typed.calls, [])
 
-    def test_codex_at_its_limit_is_out_and_woken_when_it_is_back(self):
+    def codex(self):
+        """A Codex agent for as long as it is entered, and what writes that its turn ended at its limit."""
         home = Path(tempfile.mkdtemp(dir=SCRATCH))
         record = home / "sessions/2026/12/27/rollout-1.jsonl"
         record.parent.mkdir(parents=True)
-        now = time.time()
 
         def write(message):
             session = {"cwd": self.project, "thread_source": "user"}
-            events = [{"type": "task_started"}, {"type": "task_complete", "completed_at": now, "error": {
+            events = [{"type": "task_started"}, {"type": "task_complete", "completed_at": time.time(), "error": {
                 "codex_error_info": "usage_limit_exceeded", "message": message}}]
             record.write_text("".join(json.dumps({"payload": each}) + "\n" for each in [session, *events]))
 
-        codex = {"name": "codex", "kind": "codex", "label": "codex", "command": ["codex"],
+        agent = {"name": "codex", "kind": "codex", "label": "codex", "command": ["codex"],
                  "env": {"CODEX_HOME": str(home)}, "wake": "window", "usage": "none"}
-        with mock.patch.dict(agentbus.AGENTS, {"codex": codex}), FakeKitty() as typed:
+        return mock.patch.dict(agentbus.AGENTS, {"codex": agent}), record, write
+
+    def test_codex_at_its_limit_is_out_and_woken_when_it_is_back(self):
+        agent, record, write = self.codex()
+        home, now = record.parents[4], time.time()
+        with agent, FakeKitty() as typed:
             back = time.localtime(now + 26 * 3600)
             write(time.strftime("or try again at %b ", back) + f"{back.tm_mday}th" + time.strftime(", %Y %I:%M %p.", back))
             self.assertIn("codex on", agentbus.tick(self.db)[0])
@@ -585,7 +590,33 @@ class AgentBusTest(unittest.TestCase):
             self.assertEqual([args for _, args in typed.calls][0], ("send-key", "escape"))
             self.assertIsNone(agentbus.codex_limit(home))  # at work again
             write("try again at 5:30 AM.")
-            self.assertEqual(time.localtime(agentbus.codex_limit(home)[1])[3:5], (5, 30))
+            self.assertEqual(time.localtime(agentbus.codex_limit(home)[1])[3:5], (5, 31))  # 5:30 is over
+
+    def test_codex_woken_but_still_at_its_limit_is_prompted_again(self):
+        agent, record, write = self.codex()
+        passed = time.localtime(time.time() - 7200)
+        past = time.strftime("try again at %b ", passed) + f"{passed.tm_mday}th" + time.strftime(", %Y %I:%M %p.", passed)
+        with agent, FakeKitty() as typed:
+            write(past)
+            self.assertEqual(agentbus.tick(self.db), [])  # nobody woke it: a session left at its limit
+            agentbus.check_in(self.db, self.project, "codex")
+            with agentbus.transaction(self.db):
+                agentbus.set_idle(self.db, self.project, "codex", True)
+            agentbus.send(self.db, self.project, "claude", "codex", "take AG")
+            self.db.execute("UPDATE messages SET at = at - 120 WHERE body = 'take AG'")
+            self.db.execute("DELETE FROM woken")
+            typed.calls.clear()
+            self.db.execute("UPDATE accounts SET out_until = 1 WHERE name = 'codex'")
+            for _ in range(1 + agentbus.RETURN_AGAIN):
+                self.assertEqual(agentbus.tick(self.db), ["woke codex on webapp"])
+                # Its hook runs at the prompt, then the turn ends at the limit, which no hook tells.
+                with agentbus.transaction(self.db):
+                    agentbus.set_idle(self.db, self.project, "codex", False)
+            self.assertEqual([args for _, args in typed.calls],
+                             [("send-key", "escape"), ("send-text", agentbus.BACK), ("send-key", "enter")] * 4)
+            self.assertIn("4 prompts did not restart it", agentbus.tick(self.db)[0])
+            self.assertIn("4 prompts did not restart it", agentbus.take_unread(self.db, self.project, "claude")[-1][3])
+            self.assertEqual(agentbus.tick(self.db), [])  # told once
 
     def test_warnings_come_once(self):
         agentbus.record_status(self.db, self.project, "claude", 75, 92, "5h", 1e10)
