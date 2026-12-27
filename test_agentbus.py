@@ -23,6 +23,7 @@ CONFIG = {"human": "Sam", "agents": [
 os.environ["AGENTBUS_DB"] = str(Path(SCRATCH) / "bus.db")
 os.environ["AGENTBUS_CONFIG"] = str(Path(SCRATCH) / "config.json")
 import agentbus  # noqa: E402  (reads AGENTBUS_DB and AGENTBUS_CONFIG on import)
+agentbus.ENTER_PAUSE = 0
 
 SCRIPT = Path(__file__).with_name("agentbus.py")
 # The script names its agent from CLAUDE_CONFIG_DIR, so a run from a second account's shell
@@ -658,6 +659,28 @@ class AgentBusTest(unittest.TestCase):
         self.assertEqual(len(replies[1]["result"]["tools"]), len(agentbus.TOOLS))
         self.assertFalse(replies[2]["result"]["isError"])
         self.assertEqual(agentbus.take_unread(self.db, self.project, "claude")[0][1:3], ("agy", "claude"))
+
+    def test_a_running_server_answers_with_the_script_as_it_is_now(self):
+        script = Path(tempfile.mkdtemp(dir=SCRATCH)) / "agentbus.py"
+        text = SCRIPT.read_text()
+        script.write_text(text)
+        server = subprocess.Popen([sys.executable, str(script), "mcp", "--as", "claude"], text=True, cwd=self.project,
+                                  env=INHERITED, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+
+        def inbox():
+            server.stdin.write(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                                           "params": {"name": "inbox", "arguments": {}}}) + "\n")
+            server.stdin.flush()
+            return json.loads(server.stdout.readline())["result"]["content"][0]["text"]
+
+        try:
+            self.assertEqual(inbox(), "No unread messages.")
+            script.write_text(text.replace("No unread messages.", "Nothing new."))
+            self.assertEqual(inbox(), "Nothing new.")
+            script.write_text("half an ed(it")
+            self.assertEqual(inbox(), "Nothing new.")
+        finally:
+            server.communicate(timeout=10)
 
     def test_hooks(self):
         agentbus.send(self.db, self.project, "agy", "claude2", "your turn")

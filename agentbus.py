@@ -50,6 +50,7 @@ import hashlib
 import json
 import os
 import re
+import runpy
 import shutil
 import sqlite3
 import subprocess
@@ -222,6 +223,7 @@ TELL_AFTER = 15 * 60     # a message not received for this long is reported to i
 ACT_AFTER = 10 * 60      # an ask an idle agent left alone for this long is shown again, then reported
 AT_WORK = 600            # seconds since an agent in a turn was seen, for it to be called at work
 AWAY_WORDS = r"paused|stopped|on hold|idle|not running|en pause|arrêté"
+ENTER_PAUSE = 0.5       # seconds between a prompt typed into a window and its Enter
 WAKE_AGAIN = 60          # seconds before an unanswered wake is typed again, doubled each time
 WAKE_AGAIN_MOST = 1800
 WAIT_BEAT = 10           # a wait that has not beaten for this long has ended
@@ -572,8 +574,12 @@ def kitty(address, *args):
 
 def type_prompt(address, text):
     """Types text into the window at address and submits it. The Enter goes as a key of its
-    own: Claude Code drops a carriage return sent inside the text, leaving the prompt unsent."""
-    return kitty(address, "send-text", text) and kitty(address, "send-key", "enter")
+    own: Claude Code drops a carriage return sent inside the text, leaving the prompt unsent.
+    It goes after a pause: Codex takes an Enter right behind fast text as part of a paste."""
+    if not kitty(address, "send-text", text):
+        return False
+    time.sleep(ENTER_PAUSE)
+    return kitty(address, "send-key", "enter")
 
 
 def is_idle(db, project, name):
@@ -1069,7 +1075,27 @@ def call_tool(db, project, name, tool, args):
     return f"Unknown tool {tool}.", True
 
 
+def newest_calls():
+    """A function returning call_tool as the script on disk has it now. A server lives as long as
+    its session, days at times, and a fix to the bus has to reach it."""
+    script = Path(__file__).resolve()
+    calls, read_at = call_tool, script.stat().st_mtime_ns
+
+    def newest():
+        nonlocal calls, read_at
+        try:
+            changed = script.stat().st_mtime_ns
+            if changed != read_at:
+                calls, read_at = runpy.run_path(str(script))["call_tool"], changed
+        except Exception as error:  # caught in the middle of an edit: the one read before still works
+            print(f"agentbus: {error}", file=sys.stderr)
+        return calls
+
+    return newest
+
+
 def serve(name):
+    newest = newest_calls()
     project = project_of(os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd())
     db = connect()
 
@@ -1096,8 +1122,7 @@ def serve(name):
         elif method == "tools/list":
             result = {"tools": TOOLS}
         elif method == "tools/call":
-            text, failed = call_tool(db, project, name, params.get("name"),
-                                     params.get("arguments") or {})
+            text, failed = newest()(db, project, name, params.get("name"), params.get("arguments") or {})
             result = {"content": [{"type": "text", "text": text}], "isError": failed}
         elif method == "ping":
             result = {}
