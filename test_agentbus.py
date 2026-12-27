@@ -557,6 +557,36 @@ class AgentBusTest(unittest.TestCase):
             self.assertIn("out of usage", agentbus.send(self.db, self.project, "claude2", "agy", "take AF"))
             self.assertEqual(typed.calls, [])
 
+    def test_codex_at_its_limit_is_out_and_woken_when_it_is_back(self):
+        home = Path(tempfile.mkdtemp(dir=SCRATCH))
+        record = home / "sessions/2026/12/27/rollout-1.jsonl"
+        record.parent.mkdir(parents=True)
+        now = time.time()
+
+        def write(message):
+            session = {"cwd": self.project, "thread_source": "user"}
+            events = [{"type": "task_started"}, {"type": "task_complete", "completed_at": now, "error": {
+                "codex_error_info": "usage_limit_exceeded", "message": message}}]
+            record.write_text("".join(json.dumps({"payload": each}) + "\n" for each in [session, *events]))
+
+        codex = {"name": "codex", "kind": "codex", "label": "codex", "command": ["codex"],
+                 "env": {"CODEX_HOME": str(home)}, "wake": "window", "usage": "none"}
+        with mock.patch.dict(agentbus.AGENTS, {"codex": codex}), FakeKitty() as typed:
+            back = time.localtime(now + 26 * 3600)
+            write(time.strftime("or try again at %b ", back) + f"{back.tm_mday}th" + time.strftime(", %Y %I:%M %p.", back))
+            self.assertIn("codex on", agentbus.tick(self.db)[0])
+            self.assertAlmostEqual(agentbus.away_until(self.db, "codex"), now + 26 * 3600, delta=61)
+            self.assertIn("codex ran out", agentbus.take_unread(self.db, self.project, "claude")[0][3])
+            self.assertEqual(agentbus.tick(self.db), [])  # told once
+            self.assertEqual(typed.calls, [])
+            self.db.execute("UPDATE accounts SET out_until = 1 WHERE name = 'codex'")
+            record.write_text(record.read_text() + json.dumps({"payload": {"type": "task_started"}}) + "\n")
+            self.assertIn("woke codex", agentbus.tick(self.db)[0])
+            self.assertEqual([args for _, args in typed.calls][0], ("send-key", "escape"))
+            self.assertIsNone(agentbus.codex_limit(home))  # at work again
+            write("try again at 5:30 AM.")
+            self.assertEqual(time.localtime(agentbus.codex_limit(home)[1])[3:5], (5, 30))
+
     def test_warnings_come_once(self):
         agentbus.record_status(self.db, self.project, "claude", 75, 92, "5h", 1e10)
         found = agentbus.warnings(self.db, self.project, "claude")

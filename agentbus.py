@@ -79,6 +79,8 @@ USAGE_WARN = 90          # percent of the account's 5-hour or weekly limit
 OUT_GUESS = 3600         # how long an agent that ran out is away when its reset time is unknown
 QUOTA_ERROR = re.compile(r"quota|rate.?limit|resource.?exhausted|\b429\b", re.IGNORECASE)
 # Antigravity's quota error says when it comes back: "Resets in 124h13m16s".
+# "try again at 5:30 AM", or "try again at Dec 28th, 2026 5:30 AM" on another day.
+CODEX_BACK = re.compile(r"try again at (?:(\w{3} \d+)\w\w, (\d{4}) )?(\d+:\d\d [AP]M)")
 RESETS_IN = re.compile(r"resets in (?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?", re.IGNORECASE)
 
 # What agentbus knows of each tool an agent can run in: its name in the team rules, the command
@@ -741,9 +743,60 @@ def follow_up(db):
     return told
 
 
+def codex_limit(home):
+    """(project, when its usage is back) of the newest Codex session under home, when its last turn
+    ended at the usage limit; else None. No hook runs then: Codex only writes it in its record."""
+    records = sorted(home.glob("sessions/*/*/*/*.jsonl"), key=lambda path: path.stat().st_mtime, reverse=True)
+    for record in records:
+        with record.open(encoding="utf-8") as lines:
+            session = json.loads(next(lines, "{}")).get("payload", {})
+            if session.get("thread_source") != "user":
+                continue  # a reviewer Codex runs beside the session
+            last = {}
+            for line in lines:
+                if '"task_started"' in line or '"task_complete"' in line:
+                    event = json.loads(line).get("payload", {})
+                    last = event if event.get("type") in ("task_started", "task_complete") else last
+        error = last.get("error") or {}
+        if error.get("codex_error_info") != "usage_limit_exceeded":
+            return None
+        said = CODEX_BACK.search(error.get("message", ""))
+        if not said:
+            return project_of(session["cwd"]), last["completed_at"] + OUT_GUESS
+        day, year, hour = said.groups()
+        ended = datetime.fromtimestamp(last["completed_at"])
+        at = datetime.strptime(hour, "%I:%M %p").time()
+        date = datetime.strptime(f"{day} {year}", "%b %d %Y").date() if day else ended.date()
+        return project_of(session["cwd"]), datetime.combine(date, at).timestamp()
+    return None
+
+
+def mark_codex_out(db):
+    """Marks each Codex agent out whose turn ended at its usage limit, so the lead knows and it is
+    woken when its usage is back. Returns a line for each."""
+    marked = []
+    for name, agent in AGENTS.items():
+        if agent["kind"] != "codex" or away_until(db, name):
+            continue
+        try:
+            limit = codex_limit(Path(agent["env"].get("CODEX_HOME") or Path.home() / ".codex"))
+        except (OSError, ValueError, KeyError) as error:  # the record's form is Codex's to change
+            print(f"agentbus: {name}'s record: {error!r}", file=sys.stderr)
+            continue
+        if limit and limit[1] > time.time():
+            project, back = limit
+            with transaction(db):
+                join(db, project, name)
+                db.execute("UPDATE accounts SET resets = ? WHERE name = ?", (back, name))
+                mark_out(db, project, name)
+                set_idle(db, project, name, True)
+            marked.append(f"{name} on {Path(project).name} is out of usage until about {clock(back)}")
+    return marked
+
+
 def tick(db):
     """What agentbus-tick.timer runs every minute."""
-    return follow_up(db) + wake_unread(db) + wake_returned(db)
+    return mark_codex_out(db) + follow_up(db) + wake_unread(db) + wake_returned(db)
 
 
 def wake_returned(db):
@@ -760,6 +813,9 @@ def wake_returned(db):
     for (name,) in due:
         projects = [project for (project,) in db.execute(
             "SELECT project FROM members WHERE name = ? ORDER BY at DESC", (name,))] if wakes(name) else []
+        if projects and AGENTS[name]["kind"] == "codex":
+            for project in projects:  # its menu offering a smaller model would take the Enter
+                kitty(window_address(project, name), "send-key", "escape")
         reached = next((project for project in projects
                         if type_prompt(window_address(project, name), BACK)), None)
         if not reached:
