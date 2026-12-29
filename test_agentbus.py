@@ -780,6 +780,7 @@ class AgentBusTest(unittest.TestCase):
         threading.Thread(target=accept, daemon=True).start()
         return listener.getsockname()[1]
 
+    @unittest.skipIf(sys.platform == "win32", "the machine that keeps the bus runs Linux")
     def test_another_machine_shares_the_bus(self):
         clone, environment = self.elsewhere(tempfile.mkdtemp(dir=SCRATCH))
 
