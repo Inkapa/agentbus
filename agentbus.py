@@ -806,7 +806,7 @@ def mark_codex_out(db):
     passed, is woken again. Returns a line for each marked out or given up."""
     marked = []
     for name, agent in AGENTS.items():
-        if agent["kind"] != "codex" or away_until(db, name):
+        if agent["kind"] != "codex" or agent["on"] != MACHINE or away_until(db, name):
             continue
         try:
             limit = codex_limit(Path(agent["env"].get("CODEX_HOME") or Path.home() / ".codex"))

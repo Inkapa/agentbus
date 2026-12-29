@@ -559,6 +559,12 @@ class AgentBusTest(unittest.TestCase):
             self.assertIn("out of usage", agentbus.send(self.db, self.project, "claude2", "agy", "take AF"))
             self.assertEqual(typed.calls, [])
 
+    def test_a_codex_on_another_machine_is_not_read_from_the_records_here(self):
+        agent, _, write = self.codex()
+        write("You've hit your usage limit. Try again at 11:59 PM.")
+        with agent, mock.patch.dict(agentbus.AGENTS["codex"], {"on": "desktop"}):
+            self.assertEqual(agentbus.mark_codex_out(self.db), [])
+
     def codex(self):
         """A Codex agent for as long as it is entered, and what writes that its turn ended at its limit."""
         home = Path(tempfile.mkdtemp(dir=SCRATCH))
@@ -571,7 +577,7 @@ class AgentBusTest(unittest.TestCase):
                 "codex_error_info": "usage_limit_exceeded", "message": message}}]
             record.write_text("".join(json.dumps({"payload": each}) + "\n" for each in [session, *events]))
 
-        agent = {"name": "codex", "kind": "codex", "label": "codex", "command": ["codex"],
+        agent = {"name": "codex", "kind": "codex", "label": "codex", "on": None, "command": ["codex"],
                  "env": {"CODEX_HOME": str(home)}, "wake": "window", "usage": "none"}
         return mock.patch.dict(agentbus.AGENTS, {"codex": agent}), record, write
 
