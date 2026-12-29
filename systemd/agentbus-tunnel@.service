@@ -1,0 +1,11 @@
+[Unit]
+Description=The agentbus bus on %i
+StartLimitIntervalSec=0
+
+[Service]
+ExecStart=/usr/bin/ssh -N -o BatchMode=yes -o ConnectTimeout=8 -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o ExitOnForwardFailure=yes -o LogLevel=ERROR -R 127.0.0.1:47910:%t/agentbus.sock %i
+Restart=always
+RestartSec=20
+
+[Install]
+WantedBy=default.target

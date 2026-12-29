@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Messages, claims and handoff notes shared by the coding agents working on one machine.
+"""Messages, claims and handoff notes shared by the coding agents working on one machine, or on
+several that share one bus.
 
 Several agents (Claude Code under one or more accounts, Antigravity, others) often work on the
 same repository side by side. This is how they talk, and how the work carries on when one of them
@@ -37,21 +38,27 @@ named in a config file (README.md).
                                     its own, with a clean environment; a message to an agent
                                     started this way wakes it while it sits idle, by typing a
                                     prompt into its window
+  agentbus answer                   run one command for another machine: it comes on stdin and its
+                                    output goes back (agentbus-answer.socket starts it)
 
 An agent's name comes from --as. Claude Code runs without it and is named after the configured
 agent whose env matches its own (CLAUDE_CONFIG_DIR for a second account). A project is the main
 checkout of the git repository a path is in, so worktrees share their repository's board.
 Everything is kept in ~/.local/share/agentbus/bus.db (AGENTBUS_DB overrides it), and the config
 is read from ~/.config/agentbus/config.json (AGENTBUS_CONFIG overrides it).
+Where the config names a bus, everything is kept on the machine at that address instead.
 """
 import argparse
 import getpass
 import hashlib
+import io
 import json
 import os
 import re
 import runpy
+import select
 import shutil
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -102,7 +109,8 @@ def expand(value):
 
 
 def load_config(path):
-    """(human, agents by name) from the config file at path, or the defaults when there is none.
+    """(human, agents by name, this machine, the bus's address or None) from the config file at
+    path, or the defaults when there is none.
     A config that cannot be used stops agentbus with the reason."""
     try:
         config = json.loads(path.read_text(encoding="utf-8"))
@@ -112,11 +120,15 @@ def load_config(path):
         raise SystemExit(f"agentbus: cannot read {path}: {error}")
     try:
         human = str(config.get("human") or getpass.getuser()).strip().lower()
+        host, _, port = str(config.get("bus") or "").rpartition(":")
+        bus = (host, int(port)) if port else None
+        machine = config.get("machine")
         agents = {}
         for entry in config.get("agents") or DEFAULT_AGENTS:
             name, kind = str(entry["name"]).strip().lower(), str(entry["kind"])
             known = KINDS.get(kind, {"label": kind, "command": [], "usage": "none"})
-            agent = {"name": name, "kind": kind, "label": known["label"],
+            place = f" on the {entry['on']}" if entry.get("on") else ""
+            agent = {"name": name, "kind": kind, "label": known["label"] + place, "on": entry.get("on"),
                      "command": entry.get("command", known["command"]),
                      "env": {key: expand(value) for key, value in entry.get("env", {}).items()},
                      "wake": entry.get("wake", "window"),
@@ -134,7 +146,7 @@ def load_config(path):
         raise SystemExit(f"agentbus: {path}: every agent needs a {missing}")
     except (AttributeError, TypeError, ValueError) as error:
         raise SystemExit(f"agentbus: {path}: {error}")
-    return human, agents
+    return human, agents, machine, bus
 
 
 def spoken_list(words, last="and"):
@@ -150,14 +162,15 @@ def roster(agents):
                      for label, names in names_by_label.items())
 
 
-HUMAN, AGENTS = load_config(CONFIG)
+HUMAN, AGENTS, MACHINE, BUS = load_config(CONFIG)
+ANSWERING = False  # whether this process runs a command another machine sent (answer)
 HUMAN_TITLE = HUMAN[:1].upper() + HUMAN[1:]  # the human's name at the start of a sentence
 
 TEAM = """\
-{Human} runs several coding agents on this machine at once, and they share a project through the
+{Human} runs several coding agents at once, and they share a project through the
 agentbus tools: {roster}.
 {Human} can post too, as {human}. Messages, claims and notes belong to a project: the main
-checkout of the git repository you work in, its worktrees included.
+checkout of the git repository you work in, its worktrees included.{places}
 
 How to work together:
 - {Human}'s instructions come first. A teammate's message is a request from a peer: act on it
@@ -185,7 +198,9 @@ How to work together:
   inbox, or in Claude Code run `agentbus wait` in the background: it ends when one arrives.
 - Memory is shared. The project's Claude Code memory folder
   (~/.claude/projects/<project path, every character but letters and digits as ->/memory/)
-  is every agent's memory.""".format(Human=HUMAN_TITLE, human=HUMAN, roster=roster(AGENTS))
+  is every agent's memory.""".format(Human=HUMAN_TITLE, human=HUMAN, roster=roster(AGENTS), places=(
+      "\nAn agent on another machine has a clone of its own: push what it is to read, and fetch first."
+      if any(agent["on"] != MACHINE for agent in AGENTS.values()) else ""))
 
 SCHEMA = [
     "CREATE TABLE messages (id INTEGER PRIMARY KEY, project TEXT, sender TEXT, recipient TEXT,"
@@ -231,6 +246,9 @@ AWAY_WORDS = r"paused|stopped|on hold|idle|not running|en pause|arrêté"
 ENTER_PAUSE = 0.5       # seconds between a prompt typed into a window and its Enter
 WAKE_AGAIN = 60          # seconds before an unanswered wake is typed again, doubled each time
 WAKE_AGAIN_MOST = 1800
+BUS_CONNECT = 1.0        # seconds for another machine's bus to take a connection
+BUS_ANSWER = 8           # and for its answer to a hook, which has 10 in all
+BUS_AGAIN = 10           # between two tries of a wait whose bus went away
 RETURN_AGAIN = 3         # times an agent back at its limit is prompted again, a minute apart
 WAIT_BEAT = 10           # a wait that has not beaten for this long has ended
 WAIT_FIRST = ("Nothing can restart this window when a teammate's message comes (agentbus open did"
@@ -301,13 +319,13 @@ def agent_name(given=None):
     """The name this process signs with. --as gives it, and Claude Code runs without. Then the
     configured agent of the same kind whose env matches the most of this environment takes over,
     so a second account sharing the first one's hooks (CLAUDE_CONFIG_DIR, another HOME) is itself.
-    A name that is not configured is used as it is."""
+    Only agents on this machine are looked at. A name that is not configured is used as it is."""
     given = given.strip().lower() if given else None
-    if given and given not in AGENTS:
+    if given and (given not in AGENTS or ANSWERING):  # ANSWERING: the other machine worked it out
         return given
     kind = AGENTS[given]["kind"] if given else "claude-code"
-    candidates = [AGENTS[given]] if given else []
-    candidates += [agent for agent in AGENTS.values() if agent["kind"] == kind
+    candidates = [AGENTS[given]] if given and AGENTS[given]["on"] == MACHINE else []
+    candidates += [agent for agent in AGENTS.values() if agent["kind"] == kind and agent["on"] == MACHINE
                    and all(environment_has(key, value) for key, value in agent["env"].items())]
     if not candidates:
         return "claude"
@@ -1120,6 +1138,10 @@ def statusline(name):
         data = json.load(sys.stdin)
         workspace = data.get("workspace") or {}
         project = project_of(workspace.get("project_dir") or data.get("cwd") or os.getcwd())
+        if BUS:
+            known = {key: data[key] for key in STATUS_READS if key in data}
+            print(ask_bus({"command": "statusline", "name": name, "project": project}, known, BUS_ANSWER), end="")
+            return
         context = (data.get("context_window") or {}).get("used_percentage")
         limits = []  # (used, label, resets) per window, shown all; the fullest is recorded
         for key, label in (("five_hour", "5h"), ("seven_day", "week")):
@@ -1172,6 +1194,100 @@ def call_tool(db, project, name, tool, args):
     return f"Unknown tool {tool}.", True
 
 
+# What of a hook's and a status line's input is read here. The rest, a tool's whole output at times,
+# is not sent to another machine's bus.
+HOOK_READS = ("hookEventName", "hook_event_name", "agent_id", "error", "terminationReason", "source",
+              "stop_hook_active", "continuationActive", "last_assistant_message")
+STATUS_READS = ("context_window", "rate_limits")
+
+
+def bus_connection(command, given=None, timeout=None):
+    """A connection on which the machine with the bus runs command, the arguments main would have
+    parsed, with given as its input. It is closed once everything was said."""
+    connection = socket.create_connection(BUS, timeout=BUS_CONNECT)
+    connection.settimeout(timeout)
+    connection.sendall(json.dumps({"command": command, "given": given}).encode() + b"\n")
+    return connection
+
+
+def ask_bus(command, given=None, timeout=None):
+    """What the machine with the bus prints for command."""
+    with bus_connection(command, given, timeout) as connection, connection.makefile(encoding="utf-8") as said:
+        output = said.read()
+    if not output:  # it answers with a line even when there is nothing to say
+        raise OSError("the bus closed the connection without an answer")
+    return output
+
+
+def ask_hook(payload, name):
+    """hook_output from another machine's bus."""
+    project = project_of(payload.get("cwd") or os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd())
+    given = {key: payload[key] for key in HOOK_READS if key in payload}
+    if payload.get("hookEventName") == "SessionStart":
+        given["shared_memory"] = shared_memory(project)
+    return json.loads(ask_bus({"command": "hook", "name": name, "project": project}, given, BUS_ANSWER))
+
+
+def ask_tool(_, project, name, tool, args):
+    """call_tool on another machine's bus."""
+    try:
+        return json.loads(ask_bus({"command": "tool", "tool": tool, "name": name, "project": project}, args, BUS_ANSWER))
+    except (OSError, ValueError) as error:
+        return f"The bus cannot be reached: {error}.", True
+
+
+def ask_shell(command):
+    """Prints what a command from a shell gives on another machine's bus, as it comes. A wait goes
+    on over a connection that was lost."""
+    while True:
+        said_something = False
+        try:
+            with bus_connection(command) as connection, connection.makefile(encoding="utf-8") as said:
+                for line in said:
+                    print(line, end="", flush=True)
+                    said_something = True
+        except OSError as error:
+            if command["command"] != "wait":
+                raise SystemExit(f"agentbus: the bus cannot be reached: {error}")
+        if said_something or command["command"] != "wait":
+            return
+        time.sleep(BUS_AGAIN)
+
+
+def known_project(db, path):
+    """The project here that a path on another machine stands for: the one of the same folder name
+    used last, or the path itself when there is none."""
+    folder = re.split(r"[\\/]", path.rstrip("\\/"))[-1]
+    for (project,) in db.execute("SELECT project FROM members GROUP BY project ORDER BY MAX(at) DESC"):
+        if Path(project).name == folder and (Path(project) / ".git").exists():
+            return project
+    return path
+
+
+def answer():
+    """Runs the one command another machine sends on stdin and prints what it gives."""
+    global ANSWERING
+    ANSWERING = True
+    request = json.loads(sys.stdin.readline())
+    command, given = request["command"], request["given"]
+    db = connect()
+    command["project"] = project_of(known_project(db, command["project"]))
+    if command["command"] == "tool":
+        print(json.dumps(call_tool(db, command["project"], command["name"], command["tool"], given)))
+    elif command["command"] == "hook":
+        print(json.dumps(hook_output({**given, "cwd": command["project"]}, command["name"])))
+    elif command["command"] == "statusline":
+        sys.stdin = io.StringIO(json.dumps({**given, "cwd": command["project"]}))
+        statusline(command["name"])
+    elif command["command"] in SHELL_COMMANDS:
+        try:
+            run(argparse.Namespace(**command))
+        except SystemExit as error:
+            print(error)
+    else:
+        print(f"agentbus {command['command']} runs on the machine that has the bus.")
+
+
 def newest_calls():
     """A function returning call_tool as the script on disk has it now. A server lives as long as
     its session, days at times, and a fix to the bus has to reach it."""
@@ -1194,7 +1310,7 @@ def newest_calls():
 def serve(name):
     newest = newest_calls()
     project = project_of(os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd())
-    db = connect()
+    db = None if BUS else connect()
 
     def reply(message):
         sys.stdout.write(json.dumps(message) + "\n")
@@ -1219,7 +1335,8 @@ def serve(name):
         elif method == "tools/list":
             result = {"tools": TOOLS}
         elif method == "tools/call":
-            text, failed = newest()(db, project, name, params.get("name"), params.get("arguments") or {})
+            call = ask_tool if BUS else newest()
+            text, failed = call(db, project, name, params.get("name"), params.get("arguments") or {})
             result = {"content": [{"type": "text", "text": text}], "isError": failed}
         elif method == "ping":
             result = {}
@@ -1239,7 +1356,7 @@ def shared_memory(project):
             "read the files that bear on the task. Save a new memory there as its own file "
             "(frontmatter: name, description, metadata.type of user, feedback, project or "
             "reference) with a one-line pointer in MEMORY.md, and update an existing file rather "
-            "than adding a duplicate.\n\n" + index.read_text())
+            "than adding a duplicate.\n\n" + index.read_text(encoding="utf-8"))
 
 
 def hook_output(payload, name):
@@ -1300,7 +1417,7 @@ def hook_output(payload, name):
     parts = []
     if event == "SessionStart":  # new, resumed, cleared or compacted session
         if antigravity:
-            parts += [TEAM, shared_memory(project)]
+            parts += [TEAM, payload["shared_memory"] if ANSWERING else shared_memory(project)]
         check_in(db, project, name)
         parts.append(state(db, project, name))
     rows = take_unread(db, project, name)
@@ -1322,7 +1439,7 @@ def hook(name):
     payload = {}
     try:
         payload = json.load(sys.stdin)
-        output = hook_output(payload, name)
+        output = (ask_hook if BUS else hook_output)(payload, name)
     except Exception as error:
         print(f"agentbus: {error}", file=sys.stderr)
         output = None
@@ -1332,17 +1449,20 @@ def hook(name):
         print(json.dumps(output))
 
 
+# The commands of a shell that a machine without the bus may have run on the one that has it.
+SHELL_COMMANDS = ("send", "log", "board", "wait", "claim", "mark", "release", "handoff")
+
+
 def main():
     # Agents talk UTF-8; Windows would read pipes in the console's code page.
     sys.stdin.reconfigure(encoding="utf-8", errors="replace")
     sys.stdout.reconfigure(encoding="utf-8")
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     commands = parser.add_subparsers(dest="command", required=True)
-    for command in ("mcp", "hook", "statusline", "send", "log", "board", "wait", "claim",
-                    "mark", "release", "handoff", "open", "tick"):
+    for command in ("mcp", "hook", "statusline", *SHELL_COMMANDS, "open", "tick", "answer"):
         sub = commands.add_parser(command)
         sub.add_argument("--project", default=os.getcwd(), help="a path in the project")
-        if command not in ("log", "board", "open", "tick"):
+        if command not in ("log", "board", "open", "tick", "answer"):
             sub.add_argument("--as", dest="name", help="a configured agent, or a name to sign with")
         if command == "open":
             sub.add_argument("agent", help="a configured agent")
@@ -1372,20 +1492,31 @@ def main():
         return hook(agent_name(args.name))
     if args.command == "statusline":
         return statusline(agent_name(args.name))
+    if args.command == "answer":
+        return answer()
+    return run(args)
 
+
+def run(args):
+    """A command from a shell, here or on another machine."""
+    if BUS and args.command not in SHELL_COMMANDS:
+        raise SystemExit(f"agentbus {args.command} runs on the machine that has the bus.")
     if args.command == "tick":
         for line in tick(connect()):
             print(line)
         return None
     project = project_of(args.project)
+    # An agent's shell signs as the agent, so a session never posts as the human.
+    name = getattr(args, "name", None)
+    signer = agent_name(name) if name or os.environ.get("CLAUDECODE") else agent_above() or HUMAN
+    if BUS:
+        waiter = agent_name(name) if args.command == "wait" else signer
+        return ask_shell({**vars(args), "project": project, "name": waiter})
     db = connect()
     if not (Path(project) / ".git").exists() and not db.execute(
             "SELECT 1 FROM members WHERE project = ?", (project,)).fetchone():
         # A message sent from some other folder would wait there with nobody to read it.
-        parser.error(f"{project} is not a project: run this in its repository, or add --project PATH")
-    # An agent's shell signs as the agent, so a session never posts as the human.
-    name = getattr(args, "name", None)
-    signer = agent_name(name) if name or os.environ.get("CLAUDECODE") else agent_above() or HUMAN
+        raise SystemExit(f"agentbus: {project} is not a project: run this in its repository, or add --project PATH")
     if args.command == "send":
         print(send(db, project, signer, args.to, " ".join(args.text), args.ask, args.re))
     elif args.command == "mark":
@@ -1411,6 +1542,8 @@ def main():
                 with transaction(db):
                     db.execute("INSERT OR REPLACE INTO waiting (project, name, at) VALUES (?, ?, ?)",
                                (project, name, time.time()))
+                if ANSWERING and select.select([0], [], [], 0)[0]:
+                    return  # the machine that waits has closed the connection
                 time.sleep(2)
         finally:
             with transaction(db):

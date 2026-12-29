@@ -1,0 +1,10 @@
+[Unit]
+Description=Commands for the agentbus bus from other machines
+
+[Socket]
+ListenStream=%t/agentbus.sock
+SocketMode=0600
+Accept=yes
+
+[Install]
+WantedBy=sockets.target

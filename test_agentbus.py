@@ -2,9 +2,11 @@
 import json
 import os
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -80,13 +82,13 @@ class ConfigTest(unittest.TestCase):
         self.assertIn("to sam, or to all", agentbus.TOOLS[0]["description"])
 
     def test_defaults_without_a_config(self):
-        human, agents = agentbus.load_config(Path(SCRATCH) / "missing.json")
+        human, agents, *_ = agentbus.load_config(Path(SCRATCH) / "missing.json")
         self.assertTrue(human)
         self.assertEqual({name: agent["kind"] for name, agent in agents.items()},
                          {"claude": "claude-code", "agy": "antigravity"})
 
     def test_home_in_paths(self):
-        human, agents = agentbus.load_config(self.write({"human": "sam", "agents": [
+        human, agents, *_ = agentbus.load_config(self.write({"human": "sam", "agents": [
             {"name": "claude2", "kind": "claude-code", "env": {"CLAUDE_CONFIG_DIR": "~/.claude-2"}}]}))
         self.assertEqual(agents["claude2"]["env"]["CLAUDE_CONFIG_DIR"],
                          str(agentbus.HOME) + "/.claude-2")
@@ -701,7 +703,7 @@ class AgentBusTest(unittest.TestCase):
         elsewhere = tempfile.mkdtemp(dir=SCRATCH)
         sent = subprocess.run([sys.executable, str(SCRIPT), "send", "--to", "claude", "done"], text=True,
                               capture_output=True, cwd=elsewhere, env=INHERITED)
-        self.assertEqual(sent.returncode, 2)
+        self.assertEqual(sent.returncode, 1)
         self.assertIn("is not a project", sent.stderr)
         self.assertIsNone(self.db.execute("SELECT 1 FROM messages").fetchone())
         self.run_script("send", "--project", self.project, "--to", "claude", "done")
@@ -742,6 +744,73 @@ class AgentBusTest(unittest.TestCase):
             self.assertEqual(inbox(), "Nothing new.")
         finally:
             server.communicate(timeout=10)
+
+    def elsewhere(self, folder):
+        """The environment of a machine whose bus is this one's, and its clone of the project."""
+        clone = repository(Path(self.project).name)
+        config = {**CONFIG, "machine": "desktop", "bus": f"127.0.0.1:{self.serve_bus()}", "agents": [
+            *CONFIG["agents"], {"name": "claude-desktop", "kind": "claude-code", "on": "desktop"},
+            {"name": "agy-desktop", "kind": "antigravity", "on": "desktop"}]}
+        file = Path(folder) / "elsewhere.json"
+        file.write_text(json.dumps(config))
+        environment = {**INHERITED, "AGENTBUS_CONFIG": str(file), "AGENTBUS_DB": str(Path(folder) / "none" / "bus.db")}
+        environment.pop("CLAUDE_PROJECT_DIR", None)
+        return clone, environment
+
+    def serve_bus(self):
+        """Stands in for agentbus-answer.socket: a process of agentbus answer for each connection."""
+        listener = socket.create_server(("127.0.0.1", 0))
+        self.addCleanup(listener.close)
+
+        def accept():
+            while True:
+                try:
+                    connection, _ = listener.accept()
+                except OSError:
+                    return
+                with connection:
+                    subprocess.Popen([sys.executable, str(SCRIPT), "answer"], stdin=connection, stdout=connection, env=INHERITED)
+
+        threading.Thread(target=accept, daemon=True).start()
+        return listener.getsockname()[1]
+
+    def test_another_machine_shares_the_bus(self):
+        clone, environment = self.elsewhere(tempfile.mkdtemp(dir=SCRATCH))
+
+        def there(*args, given=None):
+            return subprocess.run([sys.executable, str(SCRIPT), *args], input=given, cwd=clone, env=environment,
+                                  text=True, capture_output=True, timeout=20)
+
+        agentbus.join(self.db, self.project, "claude")
+        self.assertIn("not received yet: claude", there("send", "--as", "claude", "--to", "claude", "built it").stdout)
+        self.assertIn("claude-desktop to you", agentbus.call_tool(self.db, self.project, "claude", "inbox", {})[0])
+
+        agentbus.send(self.db, self.project, "claude", "claude-desktop", "now the é tests")
+        self.assertIn("1 unread for claude-desktop", there("wait", "--as", "claude").stdout)
+        given = json.dumps({"hook_event_name": "PostToolUse", "cwd": clone, "tool_response": "x" * 100000})
+        self.assertIn("now the é tests", json.loads(there("hook", given=given).stdout)["hookSpecificOutput"]["additionalContext"])
+        self.assertEqual(there("hook", given=given).stdout, "")
+
+        call = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                           "params": {"name": "claim", "arguments": {"what": "docs"}}}) + "\n"
+        self.assertIn("docs", json.loads(there("mcp", "--as", "agy", given=call).stdout)["result"]["content"][0]["text"])
+        self.assertEqual([(what, owner) for what, owner, *_ in agentbus.claims(self.db, self.project)], [("docs", "agy-desktop")])
+        self.assertIn("claude-desktop on", there("statusline", given=json.dumps({"cwd": clone})).stdout)
+        self.assertIn("runs on the machine that has the bus", there("open", "claude").stderr)
+        self.assertFalse(Path(environment["AGENTBUS_DB"]).exists())
+
+    def test_a_bus_out_of_reach_stops_no_agent(self):
+        clone, environment = self.elsewhere(tempfile.mkdtemp(dir=SCRATCH))
+        config = Path(environment["AGENTBUS_CONFIG"])
+        config.write_text(json.dumps({**json.loads(config.read_text()), "bus": "127.0.0.1:1"}))
+        for args, given, said in ((["hook"], {"hook_event_name": "Stop"}, ""), (["hook", "--as", "agy"], {"hookEventName": "Stop"}, "{}\n")):
+            ran = subprocess.run([sys.executable, str(SCRIPT), *args], input=json.dumps(given), cwd=clone, env=environment,
+                                 text=True, capture_output=True, timeout=20)
+            self.assertEqual((ran.returncode, ran.stdout), (0, said))
+        sent = subprocess.run([sys.executable, str(SCRIPT), "send", "hello"], cwd=clone, env=environment,
+                              text=True, capture_output=True, timeout=20)
+        self.assertIn("cannot be reached", sent.stderr)
+        self.assertEqual(sent.returncode, 1)
 
     def test_hooks(self):
         agentbus.send(self.db, self.project, "agy", "claude2", "your turn")

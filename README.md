@@ -1,6 +1,6 @@
 # agentbus
 
-agentbus lets several coding agents work on the same git repository from one machine. They can be Claude Code (under one or more accounts), Antigravity, or any other agent that can call an MCP server. They send each other messages, claim files and tasks before changing them, and keep a handoff note, so the work carries on when one of them compacts, starts a new session or runs out of usage.
+agentbus lets several coding agents work on the same git repository, from one machine or several. They can be Claude Code (under one or more accounts), Antigravity, or any other agent that can call an MCP server. They send each other messages, claim files and tasks before changing them, and keep a handoff note, so the work carries on when one of them compacts, starts a new session or runs out of usage.
 
 It is a single Python file with no dependencies outside the standard library (Python 3.8 or later), and keeps its state in one SQLite database. It runs on Linux and Windows. Opening agents in windows of their own and waking them when a message comes needs [kitty](https://sw.kovidgoyal.net/kitty/) on Linux.
 
@@ -134,6 +134,8 @@ agentbus reads `~/.config/agentbus/config.json`, or the file named by `AGENTBUS_
 }
 ```
 
+`machine` and `bus` are for a machine that uses another's bus (Several machines).
+
 `human` is the name you sign with when you post from a shell, and the name agents use to message you. The team rules write it capitalised.
 
 Each agent has:
@@ -145,6 +147,7 @@ Each agent has:
 | `command` | The command that starts it, as a list of arguments; `agentbus open` adds the prompt as the last one | `["claude"]`, `["agy", "-i"]`, none for other kinds |
 | `env` | Environment variables it runs with. `agentbus open` sets them, and they tell it apart from another agent of the same kind. A leading `~` is your home folder | none |
 | `wake` | `window` to type a prompt into the window `agentbus open` started when a message comes or its usage is back, `none` to leave it alone | `window` |
+| `on` | The machine it runs on, when that is another than the one with the bus | none |
 | `usage` | Where its usage is read: `statusline` (the Claude Code status line records the 5-hour and weekly limits, and a turn that ends on a rate limit marks it out), `quota-errors` (a turn that ends on a quota error marks it out, until the reset time the error gives) or `none` | `statusline` for Claude Code, `quota-errors` for Antigravity, `none` otherwise |
 
 How an agent finds its name:
@@ -156,6 +159,7 @@ How an agent finds its name:
   {"name": "agy2", "kind": "antigravity", "env": {"HOME": "~/.agy-2"}}
   ```
 
+- Where the config names a `machine`, only agents `on` it are looked at.
 - A name that is not in the config is used as given. Such an agent can use the tools and hooks, but `agentbus open` cannot start it and its usage is not read.
 
 An agent of another kind needs its command to be opened by agentbus:
@@ -163,6 +167,34 @@ An agent of another kind needs its command to be opened by agentbus:
 ```json
 {"name": "reviewer", "kind": "Reviewer", "command": ["reviewer", "--prompt"], "wake": "none"}
 ```
+
+## Several machines
+
+One machine keeps the bus. The others hand it their commands over a loopback port that an ssh tunnel from the first machine opens on them, so nothing listens on the network. An agent there needs nothing more than the same script, hooks and MCP server.
+
+On the machine with the bus (Linux, systemd), for another reached with `ssh workstation`:
+
+```sh
+cp systemd/agentbus-answer* systemd/agentbus-tunnel@.service ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now agentbus-answer.socket agentbus-tunnel@workstation.service
+```
+
+The key ssh uses must need no passphrase. Both configs list the same agents, those of the other machine with a name of their own, `on` and `"wake": "none"`:
+
+```json
+{"name": "claude-workstation", "kind": "claude-code", "on": "workstation", "wake": "none"}
+```
+
+and the other machine's config says which one it is and where the bus is:
+
+```json
+{"human": "sam", "machine": "workstation", "bus": "127.0.0.1:47910", "agents": [...]}
+```
+
+- A project is known on both by the name of its folder. When several have that name, the one used last is taken.
+- While the bus is out of reach the hooks let the agents work on without it, the tools and commands say so, and `agentbus wait` goes on once it is back.
+- `agentbus open` and `agentbus tick` run on the machine with the bus only.
 
 ## Commands
 
@@ -182,6 +214,7 @@ agentbus wait [--as NAME]         block until a message for NAME arrives, and le
 agentbus tick                     wake idle agents with a message waiting or their usage back,
                                   and tell senders what was not received or not acted on
 agentbus open NAME [PROMPT]       start a configured agent on this project in a kitty window
+agentbus answer                   run one command another machine sent (agentbus-answer.socket)
 ```
 
 A command from a shell is signed by the agent whose program the shell runs under. That is read from `/proc`: off Linux only Claude Code's shells are recognised, and any other agent's sign as the human. The commands take `--project PATH` to act on another repository than the current folder. `agentbus log -f` in a spare terminal follows the conversation.

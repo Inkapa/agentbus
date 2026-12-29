@@ -1,0 +1,11 @@
+[Unit]
+Description=One command for the agentbus bus from another machine
+CollectMode=inactive-or-failed
+
+[Service]
+ExecStart=%h/.local/bin/agentbus answer
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+# The agent's name comes with the command.
+UnsetEnvironment=CLAUDE_CONFIG_DIR CLAUDECODE
