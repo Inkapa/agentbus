@@ -87,6 +87,13 @@ class ConfigTest(unittest.TestCase):
         self.assertEqual({name: agent["kind"] for name, agent in agents.items()},
                          {"claude": "claude-code", "agy": "antigravity"})
 
+    def test_opencode_kind_defaults(self):
+        _, agents, *_ = agentbus.load_config(self.write({"human": "sam", "agents": [
+            {"name": "opencode", "kind": "opencode"}]}))
+        self.assertEqual(agents["opencode"]["command"], ["opencode", "--prompt"])
+        self.assertEqual(agents["opencode"]["usage"], "none")
+        self.assertEqual(agents["opencode"]["label"], "OpenCode")
+
     def test_home_in_paths(self):
         human, agents, *_ = agentbus.load_config(self.write({"human": "sam", "agents": [
             {"name": "claude2", "kind": "claude-code", "env": {"CLAUDE_CONFIG_DIR": "~/.claude-2"}}]}))

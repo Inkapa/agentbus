@@ -96,6 +96,7 @@ RESETS_IN = re.compile(r"resets in (?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?", re.IGNORE
 KINDS = {
     "claude-code": {"label": "Claude Code", "command": ["claude"], "usage": "statusline"},
     "antigravity": {"label": "Antigravity", "command": ["agy", "-i"], "usage": "quota-errors"},
+    "opencode": {"label": "OpenCode", "command": ["opencode", "--prompt"], "usage": "none"},
 }
 DEFAULT_AGENTS = [{"name": "claude", "kind": "claude-code"}, {"name": "agy", "kind": "antigravity"}]
 WAKE_MODES = ("window", "none")

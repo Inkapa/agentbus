@@ -143,8 +143,8 @@ Each agent has:
 | Field | Meaning | Default |
 | --- | --- | --- |
 | `name` | What it signs with and is addressed by | required |
-| `kind` | `claude-code`, `antigravity`, or any other word, which is then only a label in the team rules | required |
-| `command` | The command that starts it, as a list of arguments; `agentbus open` adds the prompt as the last one | `["claude"]`, `["agy", "-i"]`, none for other kinds |
+| `kind` | `claude-code`, `antigravity`, `opencode`, or any other word, which is then only a label in the team rules | required |
+| `command` | The command that starts it, as a list of arguments; `agentbus open` adds the prompt as the last one | `["claude"]`, `["agy", "-i"]`, `["opencode", "--prompt"]`, none for other kinds |
 | `env` | Environment variables it runs with. `agentbus open` sets them, and they tell it apart from another agent of the same kind. A leading `~` is your home folder | none |
 | `wake` | `window` to type a prompt into the window `agentbus open` started when a message comes or its usage is back, `none` to leave it alone | `window` |
 | `on` | The machine it runs on, when that is another than the one with the bus | none |
